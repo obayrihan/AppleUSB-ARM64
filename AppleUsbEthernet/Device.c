@@ -1,5 +1,6 @@
 #include "driver.h"
 #include "device.tmh"
+#include <string.h>
 static NTSTATUS
 AppleUsbEthernetReadMacAddress(
     _In_ WDFUSBDEVICE UsbDevice,
@@ -1020,12 +1021,147 @@ AppleUsbEthernetInitializeDataPath(
 
     return STATUS_SUCCESS;
 }
+EVT_NET_ADAPTER_SET_RECEIVE_FILTER
+AppleEvtSetReceiveFilter;
+
+VOID
+AppleEvtSetReceiveFilter(
+    _In_ NETADAPTER Adapter,
+    _In_ NETRECEIVEFILTER ReceiveFilter
+)
+{
+    PDEVICE_CONTEXT context;
+    NET_PACKET_FILTER_FLAGS flags;
+    const NET_ADAPTER_LINK_LAYER_ADDRESS* addresses;
+    SIZE_T count;
+    SIZE_T copied = 0;
+
+    context =
+        AppleAdapterGetContext(Adapter)->DeviceContext;
+
+    flags =
+        NetReceiveFilterGetPacketFilter(ReceiveFilter);
+
+    count =
+        NetReceiveFilterGetMulticastAddressCount(ReceiveFilter);
+
+    addresses =
+        NetReceiveFilterGetMulticastAddressList(ReceiveFilter);
+
+    AcquireSRWLockExclusive(&context->ReceiveFilterLock);
+
+    context->ReceiveFilterFlags = flags;
+
+    if (addresses != NULL) {
+
+        for (SIZE_T i = 0;
+            i < count && copied < APPLE_MAX_MULTICAST_ADDRESSES;
+            i++) {
+
+            if (addresses[i].Length == 6) {
+
+                CopyMemory(
+                    context->MulticastAddresses[copied],
+                    addresses[i].Address,
+                    6
+                );
+
+                copied++;
+            }
+        }
+    }
+
+    context->MulticastAddressCount = copied;
+
+    ReleaseSRWLockExclusive(&context->ReceiveFilterLock);
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "Receive filter updated: Flags=0x%08X Multicast=%u",
+        (unsigned int)flags,
+        (unsigned int)copied
+    );
+}
+
+
+BOOLEAN
+AppleUsbEthernetAcceptRxFrame(
+    _In_ PDEVICE_CONTEXT Context,
+    _In_reads_bytes_(FrameLength) const UCHAR* Frame,
+    _In_ ULONG FrameLength
+)
+{
+    static const UCHAR broadcast[6] = {
+        0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF
+    };
+
+    NET_PACKET_FILTER_FLAGS flags;
+    BOOLEAN accepted = FALSE;
+
+    if (FrameLength < 14) {
+        return FALSE;
+    }
+
+    AcquireSRWLockShared(&Context->ReceiveFilterLock);
+
+    flags = Context->ReceiveFilterFlags;
+
+    if (flags & NetPacketFilterFlagPromiscuous) {
+
+        accepted = TRUE;
+
+    }
+    else if (memcmp(Frame, broadcast, 6) == 0) {
+
+        accepted =
+            (flags & NetPacketFilterFlagBroadcast) != 0;
+
+    }
+    else if (Frame[0] & 0x01) {
+
+        if (flags & NetPacketFilterFlagAllMulticast) {
+
+            accepted = TRUE;
+
+        }
+        else if (flags & NetPacketFilterFlagMulticast) {
+
+            for (SIZE_T i = 0;
+                i < Context->MulticastAddressCount;
+                i++) {
+
+                if (memcmp(
+                    Frame,
+                    Context->MulticastAddresses[i],
+                    6
+                ) == 0) {
+
+                    accepted = TRUE;
+                    break;
+                }
+            }
+        }
+
+    }
+    else if (flags & NetPacketFilterFlagDirected) {
+
+        accepted =
+            memcmp(Frame, Context->MacAddress, 6) == 0;
+    }
+
+    ReleaseSRWLockShared(&Context->ReceiveFilterLock);
+
+    return accepted;
+}
 static VOID
 AppleUsbEthernetConfigureAdapter(
     _In_ NETADAPTER Adapter,
     _In_reads_(6) const UCHAR* MacAddress
 )
 {
+    NET_ADAPTER_RECEIVE_FILTER_CAPABILITIES filterCapabilities;
     NET_ADAPTER_LINK_LAYER_ADDRESS address;
     NET_ADAPTER_LINK_LAYER_CAPABILITIES linkCapabilities;
     NET_ADAPTER_TX_CAPABILITIES txCapabilities;
@@ -1078,6 +1214,33 @@ AppleUsbEthernetConfigureAdapter(
         Adapter,
         &txCapabilities,
         &rxCapabilities
+    );
+    NET_ADAPTER_RECEIVE_FILTER_CAPABILITIES_INIT(
+        &filterCapabilities,
+        AppleEvtSetReceiveFilter
+    );
+
+    filterCapabilities.SupportedPacketFilters =
+        (NET_PACKET_FILTER_FLAGS)(
+            NetPacketFilterFlagDirected |
+            NetPacketFilterFlagMulticast |
+            NetPacketFilterFlagAllMulticast |
+            NetPacketFilterFlagBroadcast |
+            NetPacketFilterFlagPromiscuous
+            );
+
+    filterCapabilities.MaximumMulticastAddresses =
+        APPLE_MAX_MULTICAST_ADDRESSES;
+
+    NetAdapterSetReceiveFilterCapabilities(
+        Adapter,
+        &filterCapabilities
+    );
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "Receive filter capabilities registered"
     );
 
     TraceEvents(
@@ -1179,6 +1342,17 @@ AppleUsbEthernetCreateDevice(
     }
 
     deviceContext = DeviceGetContext(device);
+    InitializeSRWLock(&deviceContext->ReceiveFilterLock);
+
+    deviceContext->ReceiveFilterFlags =
+        (NET_PACKET_FILTER_FLAGS)0;
+
+    deviceContext->MulticastAddressCount = 0;
+
+    ZeroMemory(
+        deviceContext->MulticastAddresses,
+        sizeof(deviceContext->MulticastAddresses)
+    );
     deviceContext->PrivateDeviceData = 0;
     deviceContext->UsbDevice = NULL;
     deviceContext->Adapter = NULL;

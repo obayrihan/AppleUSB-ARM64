@@ -1,3 +1,4 @@
+#define APPLE_MAX_MULTICAST_ADDRESSES 64
 /*++
 
 Module Name:
@@ -22,6 +23,7 @@ EXTERN_C_START
 // The device context performs the same job as
 // a WDM device extension in the driver frameworks
 //
+
 typedef struct _DEVICE_CONTEXT
 {
     ULONG PrivateDeviceData;
@@ -34,6 +36,13 @@ typedef struct _DEVICE_CONTEXT
 
     UCHAR MacAddress[6];
     BOOLEAN CarrierUp;
+    SRWLOCK ReceiveFilterLock;
+
+    NET_PACKET_FILTER_FLAGS ReceiveFilterFlags;
+
+    SIZE_T MulticastAddressCount;
+
+    UCHAR MulticastAddresses[APPLE_MAX_MULTICAST_ADDRESSES][6];
 
 } DEVICE_CONTEXT, * PDEVICE_CONTEXT;
 
@@ -53,7 +62,12 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(
     APPLE_ADAPTER_CONTEXT,
     AppleAdapterGetContext
 )
-
+BOOLEAN
+AppleUsbEthernetAcceptRxFrame(
+    _In_ PDEVICE_CONTEXT Context,
+    _In_reads_bytes_(FrameLength) const UCHAR* Frame,
+    _In_ ULONG FrameLength
+);
 EVT_NET_ADAPTER_CREATE_TXQUEUE AppleEvtCreateTxQueue;
 EVT_NET_ADAPTER_CREATE_RXQUEUE AppleEvtCreateRxQueue;
 

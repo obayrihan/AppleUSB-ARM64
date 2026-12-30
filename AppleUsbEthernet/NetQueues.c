@@ -556,7 +556,13 @@ AppleIndicateRxFrame(
 
         return FALSE;
     }
-
+    if (!AppleUsbEthernetAcceptRxFrame(
+        Context->DeviceContext,
+        Frame,
+        FrameLength
+    )) {
+        return FALSE;
+    }
     packetIndex = packetRing->BeginIndex;
     fragmentIndex = fragmentRing->BeginIndex;
 
