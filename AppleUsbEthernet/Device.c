@@ -4,6 +4,7 @@ static NTSTATUS
 AppleUsbEthernetReadMacAddress(
     _In_ WDFUSBDEVICE UsbDevice
 )
+
 {
     WDF_USB_CONTROL_SETUP_PACKET setupPacket;
     WDF_MEMORY_DESCRIPTOR memoryDescriptor;
@@ -97,7 +98,262 @@ AppleUsbEthernetReadMacAddress(
 
     return STATUS_SUCCESS;
 }
+static NTSTATUS
+AppleUsbEthernetInitializeDataPath(
+    _In_ WDFUSBDEVICE UsbDevice,
+    _In_ WDFUSBINTERFACE UsbInterface
+)
+{
+    WDF_USB_CONTROL_SETUP_PACKET setupPacket;
+    WDF_REQUEST_SEND_OPTIONS options;
+    WDF_USB_INTERFACE_SELECT_SETTING_PARAMS settingParams;
+    WDF_MEMORY_DESCRIPTOR memoryDescriptor;
 
+    NTSTATUS status;
+    ULONG bytesTransferred = 0;
+    UCHAR pipeCount;
+    UCHAR carrierBuffer[64] = { 0 };
+
+    BOOLEAN bulkInFound = FALSE;
+    BOOLEAN bulkOutFound = FALSE;
+    BOOLEAN carrierUp;
+
+    //
+    // Enable Apple NCM mode.
+    //
+    WDF_USB_CONTROL_SETUP_PACKET_INIT_VENDOR(
+        &setupPacket,
+        BmRequestHostToDevice,
+        BmRequestToInterface,
+        0x04,
+        0x0000,
+        0x0002
+    );
+
+    WDF_REQUEST_SEND_OPTIONS_INIT(
+        &options,
+        WDF_REQUEST_SEND_OPTION_TIMEOUT
+    );
+
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(
+        &options,
+        WDF_REL_TIMEOUT_IN_MS(3000)
+    );
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "Enabling Apple NCM mode"
+    );
+
+    status = WdfUsbTargetDeviceSendControlTransferSynchronously(
+        UsbDevice,
+        NULL,
+        &options,
+        &setupPacket,
+        NULL,
+        &bytesTransferred
+    );
+
+    if (!NT_SUCCESS(status)) {
+
+        TraceEvents(
+            TRACE_LEVEL_ERROR,
+            TRACE_DEVICE,
+            "NCM enable failed: 0x%08X",
+            (unsigned int)status
+        );
+
+        return status;
+    }
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "NCM mode enabled successfully"
+    );
+
+    //
+    // Select alternate setting 1.
+    //
+    if (WdfUsbInterfaceGetNumSettings(UsbInterface) < 2) {
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    WDF_USB_INTERFACE_SELECT_SETTING_PARAMS_INIT_SETTING(
+        &settingParams,
+        1
+    );
+
+    status = WdfUsbInterfaceSelectSetting(
+        UsbInterface,
+        WDF_NO_OBJECT_ATTRIBUTES,
+        &settingParams
+    );
+
+    if (!NT_SUCCESS(status)) {
+
+        TraceEvents(
+            TRACE_LEVEL_ERROR,
+            TRACE_DEVICE,
+            "Alternate setting selection failed: 0x%08X",
+            (unsigned int)status
+        );
+
+        return status;
+    }
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "Alternate setting 1 selected"
+    );
+
+    //
+    // Discover configured USB pipes.
+    //
+    pipeCount = WdfUsbInterfaceGetNumConfiguredPipes(
+        UsbInterface
+    );
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "Configured pipes: %u",
+        (unsigned int)pipeCount
+    );
+
+    for (UCHAR i = 0; i < pipeCount; i++) {
+
+        WDF_USB_PIPE_INFORMATION pipeInfo;
+        WDFUSBPIPE pipe;
+
+        WDF_USB_PIPE_INFORMATION_INIT(&pipeInfo);
+
+        pipe = WdfUsbInterfaceGetConfiguredPipe(
+            UsbInterface,
+            i,
+            &pipeInfo
+        );
+
+        if (pipe == NULL) {
+            continue;
+        }
+
+        TraceEvents(
+            TRACE_LEVEL_INFORMATION,
+            TRACE_DEVICE,
+            "Pipe=%u Endpoint=0x%02X Type=%u MaxPacket=%u",
+            (unsigned int)i,
+            (unsigned int)pipeInfo.EndpointAddress,
+            (unsigned int)pipeInfo.PipeType,
+            (unsigned int)pipeInfo.MaximumPacketSize
+        );
+
+        if (pipeInfo.PipeType == WdfUsbPipeTypeBulk) {
+
+            if (pipeInfo.EndpointAddress & 0x80) {
+                bulkInFound = TRUE;
+            }
+            else {
+                bulkOutFound = TRUE;
+            }
+        }
+    }
+
+    if (!bulkInFound || !bulkOutFound) {
+
+        TraceEvents(
+            TRACE_LEVEL_ERROR,
+            TRACE_DEVICE,
+            "Required bulk endpoints not found"
+        );
+
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "Both bulk endpoints validated"
+    );
+
+    //
+    // Query Apple Ethernet carrier status.
+    //
+    WDF_USB_CONTROL_SETUP_PACKET_INIT_VENDOR(
+        &setupPacket,
+        BmRequestDeviceToHost,
+        BmRequestToDevice,
+        0x45,
+        0x0000,
+        0x0002
+    );
+
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(
+        &memoryDescriptor,
+        carrierBuffer,
+        sizeof(carrierBuffer)
+    );
+
+    bytesTransferred = 0;
+
+    status = WdfUsbTargetDeviceSendControlTransferSynchronously(
+        UsbDevice,
+        NULL,
+        &options,
+        &setupPacket,
+        &memoryDescriptor,
+        &bytesTransferred
+    );
+
+    if (!NT_SUCCESS(status)) {
+
+        TraceEvents(
+            TRACE_LEVEL_ERROR,
+            TRACE_DEVICE,
+            "Carrier request failed: 0x%08X",
+            (unsigned int)status
+        );
+
+        return status;
+    }
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "Carrier response length: %u",
+        (unsigned int)bytesTransferred
+    );
+
+    if (bytesTransferred == 0) {
+        return STATUS_DEVICE_DATA_ERROR;
+    }
+
+    for (ULONG i = 0; i < bytesTransferred; i++) {
+
+        TraceEvents(
+            TRACE_LEVEL_INFORMATION,
+            TRACE_DEVICE,
+            "Carrier byte[%u] = 0x%02X",
+            (unsigned int)i,
+            (unsigned int)carrierBuffer[i]
+        );
+    }
+
+    carrierUp = (bytesTransferred == 1)
+        ? (carrierBuffer[0] == 0x04)
+        : (carrierBuffer[1] == 0x04);
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "Carrier active: %u",
+        (unsigned int)carrierUp
+    );
+
+    return STATUS_SUCCESS;
+}
 NTSTATUS
 AppleUsbEthernetCreateDevice(
     _Inout_ PWDFDEVICE_INIT DeviceInit
@@ -298,7 +554,20 @@ AppleUsbEthernetEvtDevicePrepareHardware(
                 "MAC discovery completed with status 0x%08X",
                 (unsigned int)status
             );
+            if (NT_SUCCESS(status)) {
 
+                status = AppleUsbEthernetInitializeDataPath(
+                    context->UsbDevice,
+                    usbInterface
+                );
+
+                TraceEvents(
+                    TRACE_LEVEL_INFORMATION,
+                    TRACE_DEVICE,
+                    "Data path initialization status: 0x%08X",
+                    (unsigned int)status
+                );
+            }
             return STATUS_SUCCESS;
         }
     }
