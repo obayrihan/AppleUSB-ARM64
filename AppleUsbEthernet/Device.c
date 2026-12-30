@@ -2,7 +2,8 @@
 #include "device.tmh"
 static NTSTATUS
 AppleUsbEthernetReadMacAddress(
-    _In_ WDFUSBDEVICE UsbDevice
+    _In_ WDFUSBDEVICE UsbDevice,
+    _Out_writes_(6) UCHAR* MacAddress
 )
 
 {
@@ -95,7 +96,7 @@ AppleUsbEthernetReadMacAddress(
         (unsigned int)buffer[4],
         (unsigned int)buffer[5]
     );
-
+    CopyMemory(MacAddress, buffer, 6);
     return STATUS_SUCCESS;
 }
 static USHORT
@@ -383,9 +384,160 @@ AppleUsbEthernetProbeRx(
     return status;
 }
 static NTSTATUS
+AppleUsbEthernetSendDhcpDiscover(
+    _In_ WDFUSBPIPE BulkOutPipe,
+    _In_reads_(6) const UCHAR* MacAddress
+)
+{
+    UCHAR frame[342] = { 0 };
+
+    PUCHAR ip = frame + 14;
+    PUCHAR udp = ip + 20;
+    PUCHAR dhcp = udp + 8;
+
+    ULONG sum = 0;
+    USHORT checksum;
+    ULONG bytesWritten = 0;
+    NTSTATUS status;
+
+    WDF_MEMORY_DESCRIPTOR memoryDescriptor;
+    WDF_REQUEST_SEND_OPTIONS options;
+
+    //
+    // Ethernet header.
+    //
+    for (ULONG i = 0; i < 6; i++) {
+        frame[i] = 0xFF;
+        frame[6 + i] = MacAddress[i];
+    }
+
+    frame[12] = 0x08;
+    frame[13] = 0x00;
+
+    //
+    // IPv4 header: 0.0.0.0 -> 255.255.255.255.
+    //
+    ip[0] = 0x45;
+    ip[2] = 0x01;
+    ip[3] = 0x48;
+    ip[8] = 64;
+    ip[9] = 17;
+
+    ip[16] = 255;
+    ip[17] = 255;
+    ip[18] = 255;
+    ip[19] = 255;
+
+    for (ULONG i = 0; i < 20; i += 2) {
+        sum += ((ULONG)ip[i] << 8) | ip[i + 1];
+    }
+
+    while (sum >> 16) {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+
+    checksum = (USHORT)(~sum);
+
+    ip[10] = (UCHAR)(checksum >> 8);
+    ip[11] = (UCHAR)checksum;
+
+    //
+    // UDP: client port 68 -> server port 67.
+    //
+    udp[1] = 68;
+    udp[3] = 67;
+    udp[4] = 0x01;
+    udp[5] = 0x34;
+
+    //
+    // DHCP Discover message.
+    //
+    dhcp[0] = 1;
+    dhcp[1] = 1;
+    dhcp[2] = 6;
+
+    // Diagnostic transaction ID: 0x41554231.
+    dhcp[4] = 0x41;
+    dhcp[5] = 0x55;
+    dhcp[6] = 0x42;
+    dhcp[7] = 0x31;
+
+    dhcp[10] = 0x80;
+
+    CopyMemory(dhcp + 28, MacAddress, 6);
+
+    // DHCP magic cookie.
+    dhcp[236] = 99;
+    dhcp[237] = 130;
+    dhcp[238] = 83;
+    dhcp[239] = 99;
+
+    // Option 53: DHCP Discover.
+    dhcp[240] = 53;
+    dhcp[241] = 1;
+    dhcp[242] = 1;
+
+    // Option 61: client identifier.
+    dhcp[243] = 61;
+    dhcp[244] = 7;
+    dhcp[245] = 1;
+
+    CopyMemory(dhcp + 246, MacAddress, 6);
+
+    // End of options.
+    dhcp[252] = 255;
+
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(
+        &memoryDescriptor,
+        frame,
+        sizeof(frame)
+    );
+
+    WDF_REQUEST_SEND_OPTIONS_INIT(
+        &options,
+        WDF_REQUEST_SEND_OPTION_TIMEOUT
+    );
+
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(
+        &options,
+        WDF_REL_TIMEOUT_IN_MS(2000)
+    );
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "Sending DHCP Discover XID=0x41554231"
+    );
+
+    status = WdfUsbTargetPipeWriteSynchronously(
+        BulkOutPipe,
+        NULL,
+        &options,
+        &memoryDescriptor,
+        &bytesWritten
+    );
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "DHCP TX status=0x%08X Bytes=%u",
+        (unsigned int)status,
+        (unsigned int)bytesWritten
+    );
+
+    if (NT_SUCCESS(status) &&
+        bytesWritten != sizeof(frame)) {
+
+        return STATUS_DEVICE_DATA_ERROR;
+    }
+
+    return status;
+}
+static NTSTATUS
 AppleUsbEthernetInitializeDataPath(
     _In_ WDFUSBDEVICE UsbDevice,
-    _In_ WDFUSBINTERFACE UsbInterface
+    _In_ WDFUSBINTERFACE UsbInterface,
+    _In_reads_(6) const UCHAR* MacAddress
 )
 {
     WDF_USB_CONTROL_SETUP_PACKET setupPacket;
@@ -401,6 +553,7 @@ AppleUsbEthernetInitializeDataPath(
     BOOLEAN bulkInFound = FALSE;
     BOOLEAN bulkOutFound = FALSE;
     WDFUSBPIPE bulkInPipe = NULL;
+    WDFUSBPIPE bulkOutPipe = NULL;
     BOOLEAN carrierUp;
 
     //
@@ -543,6 +696,7 @@ AppleUsbEthernetInitializeDataPath(
             }
             else {
                 bulkOutFound = TRUE;
+                bulkOutPipe = pipe;
             }
         }
     }
@@ -645,6 +799,25 @@ AppleUsbEthernetInitializeDataPath(
         "RX probe completed: 0x%08X",
         (unsigned int)status
     );
+    if (carrierUp) {
+
+        status = AppleUsbEthernetSendDhcpDiscover(
+            bulkOutPipe,
+            MacAddress
+        );
+
+        if (NT_SUCCESS(status)) {
+
+            status = AppleUsbEthernetProbeRx(bulkInPipe);
+
+            TraceEvents(
+                TRACE_LEVEL_INFORMATION,
+                TRACE_DEVICE,
+                "Post-transmission RX status: 0x%08X",
+                (unsigned int)status
+            );
+        }
+    }
     return STATUS_SUCCESS;
 }
 NTSTATUS
@@ -709,6 +882,7 @@ AppleUsbEthernetEvtDevicePrepareHardware(
     _In_ WDFDEVICE Device,
     _In_ WDFCMRESLIST ResourcesRaw,
     _In_ WDFCMRESLIST ResourcesTranslated
+
 )
 {
     PDEVICE_CONTEXT context;
@@ -716,6 +890,7 @@ AppleUsbEthernetEvtDevicePrepareHardware(
     USB_DEVICE_DESCRIPTOR descriptor;
     NTSTATUS status;
     UCHAR interfaceCount;
+    UCHAR macAddress[6] = { 0 };
 
     UNREFERENCED_PARAMETER(ResourcesRaw);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
@@ -838,7 +1013,8 @@ AppleUsbEthernetEvtDevicePrepareHardware(
             );
 
             status = AppleUsbEthernetReadMacAddress(
-                context->UsbDevice
+                context->UsbDevice,
+                macAddress
             );
 
             TraceEvents(
@@ -851,7 +1027,8 @@ AppleUsbEthernetEvtDevicePrepareHardware(
 
                 status = AppleUsbEthernetInitializeDataPath(
                     context->UsbDevice,
-                    usbInterface
+                    usbInterface,
+                    macAddress
                 );
 
                 TraceEvents(
