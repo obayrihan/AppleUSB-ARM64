@@ -40,16 +40,6 @@ These results are from development testing, not an exhaustive compatibility test
 
 Short connectivity interruptions occurred while the adapter still showed as connected. Diagnosing these interruptions and validating reliable recovery are current development priorities.
 
-## Architecture
-
-```mermaid
-flowchart TD
-    A["Apple mobile device / Personal Hotspot"] <-->|USB bulk transfers| B["Apple USB transport / NCM framing"]
-    B <--> C["UMDF 2 driver"]
-    C <--> D["NetAdapterCx TX and RX queues"]
-    D <--> E["Windows Ethernet and TCP/IP stack"]
-    E <--> F["Windows applications"]
-```
 
 The driver identifies a compatible Apple USB interface, initializes the USB data path, obtains its MAC address, and exposes a Windows network adapter. It handles Ethernet frame transmission and reception through NetAdapterCx queues and applies the Windows receive-filter configuration. Standard IP configuration and routing are handled by the Windows networking stack.
 
