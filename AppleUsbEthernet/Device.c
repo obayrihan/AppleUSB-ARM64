@@ -123,7 +123,85 @@ AppleUsbEthernetEvtDevicePrepareHardware(
         (unsigned int)interfaceCount
     );
 
-    return STATUS_SUCCESS;
+    //
+    // Restrict this experimental driver to the tested iPad.
+    //
+    if (descriptor.idVendor != 0x05AC ||
+        descriptor.idProduct != 0x12AB) {
+
+        TraceEvents(
+            TRACE_LEVEL_ERROR,
+            TRACE_DEVICE,
+            "Unsupported Apple USB device"
+        );
+
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    //
+    // Locate the Apple USB Ethernet interface.
+    //
+    for (UCHAR i = 0; i < interfaceCount; i++) {
+
+        WDFUSBINTERFACE usbInterface;
+        USB_INTERFACE_DESCRIPTOR interfaceDescriptor;
+
+        usbInterface = WdfUsbTargetDeviceGetInterface(
+            context->UsbDevice,
+            i
+        );
+
+        if (usbInterface == NULL) {
+            continue;
+        }
+
+        if (WdfUsbInterfaceGetNumSettings(usbInterface) == 0) {
+            continue;
+        }
+
+        ZeroMemory(
+            &interfaceDescriptor,
+            sizeof(interfaceDescriptor)
+        );
+
+        WdfUsbInterfaceGetDescriptor(
+            usbInterface,
+            0,
+            &interfaceDescriptor
+        );
+
+        TraceEvents(
+            TRACE_LEVEL_INFORMATION,
+            TRACE_DEVICE,
+            "Interface=%u Class=%02X Subclass=%02X Protocol=%02X",
+            (unsigned int)interfaceDescriptor.bInterfaceNumber,
+            (unsigned int)interfaceDescriptor.bInterfaceClass,
+            (unsigned int)interfaceDescriptor.bInterfaceSubClass,
+            (unsigned int)interfaceDescriptor.bInterfaceProtocol
+        );
+
+        if (interfaceDescriptor.bInterfaceNumber == 0x02 &&
+            interfaceDescriptor.bInterfaceClass == 0xFF &&
+            interfaceDescriptor.bInterfaceSubClass == 0xFD &&
+            interfaceDescriptor.bInterfaceProtocol == 0x01) {
+
+            TraceEvents(
+                TRACE_LEVEL_INFORMATION,
+                TRACE_DEVICE,
+                "Apple USB Ethernet interface validated"
+            );
+
+            return STATUS_SUCCESS;
+        }
+    }
+
+    TraceEvents(
+        TRACE_LEVEL_ERROR,
+        TRACE_DEVICE,
+        "Expected Apple USB Ethernet interface not found"
+    );
+
+    return STATUS_NOT_SUPPORTED;
 }
 
 
