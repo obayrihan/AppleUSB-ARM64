@@ -18,6 +18,7 @@ Environment:
 #include <wdf.h>
 #include <usb.h>
 #include <wdfusb.h>
+#include <netadaptercx.h>
 #include <initguid.h>
 
 #include "device.h"

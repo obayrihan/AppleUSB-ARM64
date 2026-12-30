@@ -1040,6 +1040,72 @@ AppleUsbEthernetInitializeDataPath(
     }
     return STATUS_SUCCESS;
 }
+static VOID
+AppleUsbEthernetConfigureAdapter(
+    _In_ NETADAPTER Adapter,
+    _In_reads_(6) const UCHAR* MacAddress
+)
+{
+    NET_ADAPTER_LINK_LAYER_ADDRESS address;
+    NET_ADAPTER_LINK_LAYER_CAPABILITIES linkCapabilities;
+    NET_ADAPTER_TX_CAPABILITIES txCapabilities;
+    NET_ADAPTER_RX_CAPABILITIES rxCapabilities;
+
+    NET_ADAPTER_LINK_LAYER_ADDRESS_INIT(
+        &address,
+        6,
+        MacAddress
+    );
+
+    NetAdapterSetPermanentLinkLayerAddress(
+        Adapter,
+        &address
+    );
+
+    NetAdapterSetCurrentLinkLayerAddress(
+        Adapter,
+        &address
+    );
+
+    NET_ADAPTER_LINK_LAYER_CAPABILITIES_INIT(
+        &linkCapabilities,
+        480000000ULL,
+        480000000ULL
+    );
+
+    NetAdapterSetLinkLayerCapabilities(
+        Adapter,
+        &linkCapabilities
+    );
+
+    NetAdapterSetLinkLayerMtuSize(
+        Adapter,
+        1500
+    );
+
+    NET_ADAPTER_TX_CAPABILITIES_INIT(
+        &txCapabilities,
+        1
+    );
+
+    NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(
+        &rxCapabilities,
+        1514,
+        1
+    );
+
+    NetAdapterSetDataPathCapabilities(
+        Adapter,
+        &txCapabilities,
+        &rxCapabilities
+    );
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "Network adapter capabilities configured"
+    );
+}
 NTSTATUS
 AppleUsbEthernetCreateDevice(
     _Inout_ PWDFDEVICE_INIT DeviceInit
@@ -1050,6 +1116,20 @@ AppleUsbEthernetCreateDevice(
     PDEVICE_CONTEXT deviceContext;
     WDFDEVICE device;
     NTSTATUS status;
+    NETADAPTER_INIT* adapterInit;
+    status = NetDeviceInitConfig(DeviceInit);
+
+    if (!NT_SUCCESS(status)) {
+
+        TraceEvents(
+            TRACE_LEVEL_ERROR,
+            TRACE_DEVICE,
+            "NetDeviceInitConfig failed: 0x%08X",
+            (unsigned int)status
+        );
+
+        return status;
+    }
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpCallbacks);
 
@@ -1082,6 +1162,47 @@ AppleUsbEthernetCreateDevice(
     deviceContext = DeviceGetContext(device);
     deviceContext->PrivateDeviceData = 0;
     deviceContext->UsbDevice = NULL;
+    deviceContext->Adapter = NULL;
+    deviceContext->BulkInPipe = NULL;
+    deviceContext->BulkOutPipe = NULL;
+    deviceContext->CarrierUp = FALSE;
+
+    ZeroMemory(
+        deviceContext->MacAddress,
+        sizeof(deviceContext->MacAddress)
+    );
+
+    adapterInit = NetAdapterInitAllocate(device);
+
+    if (adapterInit == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    status = NetAdapterCreate(
+        adapterInit,
+        WDF_NO_OBJECT_ATTRIBUTES,
+        &deviceContext->Adapter
+    );
+
+    NetAdapterInitFree(adapterInit);
+
+    if (!NT_SUCCESS(status)) {
+
+        TraceEvents(
+            TRACE_LEVEL_ERROR,
+            TRACE_DEVICE,
+            "NetAdapterCreate failed: 0x%08X",
+            (unsigned int)status
+        );
+
+        return status;
+    }
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "NETADAPTER object created successfully"
+    );
 
     status = WdfDeviceCreateDeviceInterface(
         device,
@@ -1244,7 +1365,16 @@ AppleUsbEthernetEvtDevicePrepareHardware(
                 (unsigned int)status
             );
             if (NT_SUCCESS(status)) {
+                CopyMemory(
+                    context->MacAddress,
+                    macAddress,
+                    6
+                );
 
+                AppleUsbEthernetConfigureAdapter(
+                    context->Adapter,
+                    context->MacAddress
+                );
                 status = AppleUsbEthernetInitializeDataPath(
                     context->UsbDevice,
                     usbInterface,

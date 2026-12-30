@@ -27,6 +27,14 @@ typedef struct _DEVICE_CONTEXT
     ULONG PrivateDeviceData;
     WDFUSBDEVICE UsbDevice;
 
+    NETADAPTER Adapter;
+
+    WDFUSBPIPE BulkInPipe;
+    WDFUSBPIPE BulkOutPipe;
+
+    UCHAR MacAddress[6];
+    BOOLEAN CarrierUp;
+
 } DEVICE_CONTEXT, * PDEVICE_CONTEXT;
 
 //
