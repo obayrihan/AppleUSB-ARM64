@@ -109,12 +109,171 @@ AppleUsbEthernetReadLe16(
         ((USHORT)Buffer[1] << 8)
         );
 }
+static BOOLEAN
+AppleUsbEthernetInspectDhcpOffer(
+    _In_reads_bytes_(FrameLength) const UCHAR* Frame,
+    _In_ ULONG FrameLength,
+    _In_reads_(6) const UCHAR* MacAddress
+)
+{
+    const UCHAR* ip;
+    const UCHAR* udp;
+    const UCHAR* dhcp;
 
+    ULONG ipHeaderLength;
+    ULONG ipTotalLength;
+    ULONG udpLength;
+    ULONG dhcpLength;
+    ULONG offset;
+
+    BOOLEAN offer = FALSE;
+
+    if (FrameLength < 14 + 20 + 8 + 240) {
+        return FALSE;
+    }
+
+    // IPv4 Ethernet frame.
+    if (Frame[12] != 0x08 || Frame[13] != 0x00) {
+        return FALSE;
+    }
+
+    ip = Frame + 14;
+
+    if ((ip[0] >> 4) != 4 || ip[9] != 17) {
+        return FALSE;
+    }
+
+    ipHeaderLength = (ip[0] & 0x0F) * 4;
+    ipTotalLength = ((ULONG)ip[2] << 8) | ip[3];
+
+    if (ipHeaderLength < 20 ||
+        ipTotalLength > FrameLength - 14 ||
+        ipTotalLength < ipHeaderLength + 8 + 240) {
+
+        return FALSE;
+    }
+
+    // Do not process fragmented IPv4 packets.
+    if ((((ULONG)ip[6] << 8) | ip[7]) & 0x3FFF) {
+        return FALSE;
+    }
+
+    udp = ip + ipHeaderLength;
+
+    // DHCP server port 67 -> client port 68.
+    if (udp[0] != 0 || udp[1] != 67 ||
+        udp[2] != 0 || udp[3] != 68) {
+
+        return FALSE;
+    }
+
+    udpLength = ((ULONG)udp[4] << 8) | udp[5];
+
+    if (udpLength < 248 ||
+        udpLength > ipTotalLength - ipHeaderLength) {
+
+        return FALSE;
+    }
+
+    dhcp = udp + 8;
+    dhcpLength = udpLength - 8;
+
+    // BOOTP reply, Ethernet hardware address.
+    if (dhcp[0] != 2 ||
+        dhcp[1] != 1 ||
+        dhcp[2] != 6) {
+
+        return FALSE;
+    }
+
+    // Match our diagnostic transaction ID.
+    if (dhcp[4] != 0x41 ||
+        dhcp[5] != 0x55 ||
+        dhcp[6] != 0x42 ||
+        dhcp[7] != 0x31) {
+
+        return FALSE;
+    }
+
+    // Match our MAC address.
+    for (ULONG i = 0; i < 6; i++) {
+        if (dhcp[28 + i] != MacAddress[i]) {
+            return FALSE;
+        }
+    }
+
+    // Validate DHCP magic cookie.
+    if (dhcp[236] != 99 ||
+        dhcp[237] != 130 ||
+        dhcp[238] != 83 ||
+        dhcp[239] != 99) {
+
+        return FALSE;
+    }
+
+    // Parse DHCP options safely.
+    offset = 240;
+
+    while (offset < dhcpLength) {
+
+        UCHAR code = dhcp[offset++];
+        ULONG optionLength;
+
+        if (code == 0) {
+            continue;
+        }
+
+        if (code == 255) {
+
+            if (offer) {
+
+                TraceEvents(
+                    TRACE_LEVEL_INFORMATION,
+                    TRACE_DEVICE,
+                    "DHCP OFFER: IP=%u.%u.%u.%u ServerSource=%u.%u.%u.%u",
+                    (unsigned int)dhcp[16],
+                    (unsigned int)dhcp[17],
+                    (unsigned int)dhcp[18],
+                    (unsigned int)dhcp[19],
+                    (unsigned int)ip[12],
+                    (unsigned int)ip[13],
+                    (unsigned int)ip[14],
+                    (unsigned int)ip[15]
+                );
+
+                return TRUE;
+            }
+
+            return FALSE;
+        }
+
+        if (offset >= dhcpLength) {
+            return FALSE;
+        }
+
+        optionLength = dhcp[offset++];
+
+        if (optionLength > dhcpLength - offset) {
+            return FALSE;
+        }
+
+        // Option 53, value 2 = DHCP Offer.
+        if (code == 53 && optionLength == 1) {
+            offer = (dhcp[offset] == 2);
+        }
+
+        offset += optionLength;
+    }
+
+    return FALSE;
+}
 
 static NTSTATUS
 AppleUsbEthernetInspectNcm(
     _In_reads_bytes_(Length) const UCHAR* Buffer,
-    _In_ ULONG Length
+    _In_ ULONG Length,
+    _In_reads_(6) const UCHAR* MacAddress,
+    _Out_ PBOOLEAN OfferFound
 )
 {
     ULONG headerLength;
@@ -124,6 +283,9 @@ AppleUsbEthernetInspectNcm(
     ULONG ndpLength;
     ULONG frameCount = 0;
     ULONG limit;
+    BOOLEAN offerFound = FALSE;
+
+    *OfferFound = FALSE;
 
     if (Length < 108) {
         return STATUS_DEVICE_DATA_ERROR;
@@ -211,7 +373,7 @@ AppleUsbEthernetInspectNcm(
                 "NCM inspection complete: %u Ethernet frames",
                 (unsigned int)frameCount
             );
-
+            *OfferFound = offerFound;
             return STATUS_SUCCESS;
         }
 
@@ -245,13 +407,25 @@ AppleUsbEthernetInspectNcm(
             (unsigned int)frameLength,
             (unsigned int)etherType
         );
+        if (etherType == 0x0800) {
+
+            if (AppleUsbEthernetInspectDhcpOffer(
+                frame,
+                frameLength,
+                MacAddress
+            )) {
+                offerFound = TRUE;
+            }
+        }
     }
 
     return STATUS_DEVICE_DATA_ERROR;
 }
 static NTSTATUS
 AppleUsbEthernetProbeRx(
-    _In_ WDFUSBPIPE BulkInPipe
+    _In_ WDFUSBPIPE BulkInPipe,
+    _In_reads_(6) const UCHAR* MacAddress,
+    _In_ BOOLEAN WaitForOffer
 )
 {
     WDFMEMORY memory;
@@ -261,7 +435,12 @@ AppleUsbEthernetProbeRx(
     PVOID rawBuffer;
     PUCHAR buffer;
     ULONG bytesRead;
+    ULONG maxAttempts;
+
     NTSTATUS status;
+    NTSTATUS result = STATUS_IO_TIMEOUT;
+
+    BOOLEAN offerFound;
 
     status = WdfMemoryCreate(
         WDF_NO_OBJECT_ATTRIBUTES,
@@ -294,15 +473,19 @@ AppleUsbEthernetProbeRx(
         WDF_REL_TIMEOUT_IN_MS(1000)
     );
 
+    maxAttempts = WaitForOffer ? 8 : 4;
+
     TraceEvents(
         TRACE_LEVEL_INFORMATION,
         TRACE_DEVICE,
-        "Starting USB receive probe"
+        "Starting USB receive probe WaitForOffer=%u",
+        (unsigned int)WaitForOffer
     );
 
-    for (ULONG attempt = 0; attempt < 4; attempt++) {
+    for (ULONG attempt = 0; attempt < maxAttempts; attempt++) {
 
         bytesRead = 0;
+        offerFound = FALSE;
 
         status = WdfUsbTargetPipeReadSynchronously(
             BulkInPipe,
@@ -322,66 +505,97 @@ AppleUsbEthernetProbeRx(
         );
 
         if (!NT_SUCCESS(status)) {
+
+            if (status == STATUS_IO_TIMEOUT) {
+                continue;
+            }
+
+            result = status;
+            break;
+        }
+
+        if (bytesRead < 4 || bytesRead > 65536) {
             continue;
         }
 
-        if (bytesRead >= 4) {
+        TraceEvents(
+            TRACE_LEVEL_INFORMATION,
+            TRACE_DEVICE,
+            "RX header: %02X %02X %02X %02X",
+            (unsigned int)buffer[0],
+            (unsigned int)buffer[1],
+            (unsigned int)buffer[2],
+            (unsigned int)buffer[3]
+        );
+
+        if (bytesRead == 4 &&
+            buffer[0] == 0x00 &&
+            buffer[1] == 0x01) {
 
             TraceEvents(
                 TRACE_LEVEL_INFORMATION,
                 TRACE_DEVICE,
-                "RX header: %02X %02X %02X %02X",
-                (unsigned int)buffer[0],
-                (unsigned int)buffer[1],
-                (unsigned int)buffer[2],
-                (unsigned int)buffer[3]
+                "Apple USB control frame received"
             );
 
-            if (bytesRead == 4 &&
-                buffer[0] == 0x00 &&
-                buffer[1] == 0x01) {
+            continue;
+        }
 
-                TraceEvents(
-                    TRACE_LEVEL_INFORMATION,
-                    TRACE_DEVICE,
-                    "Apple USB control frame received"
-                );
+        if (bytesRead >= 12 &&
+            buffer[0] == 0x4E &&
+            buffer[1] == 0x43 &&
+            buffer[2] == 0x4D &&
+            buffer[3] == 0x48) {
 
+            status = AppleUsbEthernetInspectNcm(
+                buffer,
+                bytesRead,
+                MacAddress,
+                &offerFound
+            );
+
+            TraceEvents(
+                TRACE_LEVEL_INFORMATION,
+                TRACE_DEVICE,
+                "NCM inspection status: 0x%08X",
+                (unsigned int)status
+            );
+
+            if (!NT_SUCCESS(status)) {
                 continue;
             }
 
-            if (bytesRead >= 12 &&
-                buffer[0] == 0x4E &&
-                buffer[1] == 0x43 &&
-                buffer[2] == 0x4D &&
-                buffer[3] == 0x48) {
+            if (!WaitForOffer || offerFound) {
 
-                TraceEvents(
-                    TRACE_LEVEL_INFORMATION,
-                    TRACE_DEVICE,
-                    "NCM transfer block signature detected"
-                );
+                result = STATUS_SUCCESS;
 
-                status = AppleUsbEthernetInspectNcm(
-                    buffer,
-                    bytesRead
-                );
+                if (WaitForOffer) {
 
-                TraceEvents(
-                    TRACE_LEVEL_INFORMATION,
-                    TRACE_DEVICE,
-                    "NCM inspection status: 0x%08X",
-                    (unsigned int)status
-                );
+                    TraceEvents(
+                        TRACE_LEVEL_INFORMATION,
+                        TRACE_DEVICE,
+                        "Matching DHCP Offer validated"
+                    );
+                }
 
                 break;
             }
         }
     }
 
+    if (WaitForOffer && !NT_SUCCESS(result)) {
+
+        TraceEvents(
+            TRACE_LEVEL_WARNING,
+            TRACE_DEVICE,
+            "DHCP Offer not received: 0x%08X",
+            (unsigned int)result
+        );
+    }
+
     WdfObjectDelete(memory);
 
-    return status;
+    return result;
 }
 static NTSTATUS
 AppleUsbEthernetSendDhcpDiscover(
@@ -791,8 +1005,11 @@ AppleUsbEthernetInitializeDataPath(
         "Carrier active: %u",
         (unsigned int)carrierUp
     );
-    status = AppleUsbEthernetProbeRx(bulkInPipe);
-
+    status = AppleUsbEthernetProbeRx(
+        bulkInPipe,
+        MacAddress,
+        FALSE
+    );
     TraceEvents(
         TRACE_LEVEL_INFORMATION,
         TRACE_DEVICE,
@@ -808,8 +1025,11 @@ AppleUsbEthernetInitializeDataPath(
 
         if (NT_SUCCESS(status)) {
 
-            status = AppleUsbEthernetProbeRx(bulkInPipe);
-
+            status = AppleUsbEthernetProbeRx(
+                bulkInPipe,
+                MacAddress,
+                TRUE
+            );
             TraceEvents(
                 TRACE_LEVEL_INFORMATION,
                 TRACE_DEVICE,
