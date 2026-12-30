@@ -1,0 +1,10 @@
+.vs/
+ARM64/
+x64/
+Debug/
+Release/
+*.user
+*.bak
+*.pfx
+*.cer
+*.log

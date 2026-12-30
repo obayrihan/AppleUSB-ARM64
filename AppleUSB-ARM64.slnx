@@ -1,0 +1,11 @@
+<Solution>
+  <Configurations>
+    <Platform Name="ARM64" />
+    <Platform Name="x64" />
+  </Configurations>
+  <Project Path="AppleUsbEthernet/AppleUsbEthernet.vcxproj" Id="599ff144-2a3a-4bc7-96c9-7e1bf2fc9cf4">
+    <Platform Solution="Debug|x64" Project="ARM64" />
+    <Deploy Solution="*|x64" />
+    <Deploy Solution="Release|ARM64" />
+  </Project>
+</Solution>
