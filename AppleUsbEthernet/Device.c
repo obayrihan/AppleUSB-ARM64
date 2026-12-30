@@ -1011,7 +1011,7 @@ AppleUsbEthernetInitializeDataPath(
     );
     Context->BulkInPipe = bulkInPipe;
     Context->BulkOutPipe = bulkOutPipe;
-    Context->CarrierUp = carrierUp;
+    InterlockedExchange(&Context->CarrierUp, carrierUp ? 1 : 0);
 
     TraceEvents(
         TRACE_LEVEL_INFORMATION,
@@ -1256,7 +1256,7 @@ AppleUsbEthernetUpdateLinkState(
 {
     NET_ADAPTER_LINK_STATE linkState;
 
-    if (Context->CarrierUp) {
+    if (AppleUsbEthernetIsCarrierUp(Context)) {
 
         NET_ADAPTER_LINK_STATE_INIT(
             &linkState,
@@ -1283,8 +1283,169 @@ AppleUsbEthernetUpdateLinkState(
         TRACE_LEVEL_INFORMATION,
         TRACE_DEVICE,
         "Network link state updated: Carrier=%u",
-        (unsigned int)Context->CarrierUp
+        (unsigned int)AppleUsbEthernetIsCarrierUp(Context)
     );
+}
+EVT_WDF_TIMER AppleEvtCarrierTimer;
+EVT_WDF_DEVICE_D0_ENTRY AppleEvtDeviceD0Entry;
+EVT_WDF_DEVICE_D0_EXIT AppleEvtDeviceD0Exit;
+
+VOID
+AppleEvtCarrierTimer(
+    _In_ WDFTIMER Timer
+)
+{
+    WDFDEVICE device;
+    PDEVICE_CONTEXT context;
+
+    WDF_USB_CONTROL_SETUP_PACKET setupPacket;
+    WDF_REQUEST_SEND_OPTIONS options;
+    WDF_MEMORY_DESCRIPTOR memoryDescriptor;
+
+    UCHAR buffer[64] = { 0 };
+    ULONG bytesTransferred = 0;
+    NTSTATUS status;
+
+    device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
+    context = DeviceGetContext(device);
+
+    if (InterlockedCompareExchange(
+        &context->CarrierPollBusy, 1, 0
+    ) != 0) {
+        return;
+    }
+
+    if (context->UsbDevice == NULL) {
+        goto Exit;
+    }
+
+    WDF_USB_CONTROL_SETUP_PACKET_INIT_VENDOR(
+        &setupPacket,
+        BmRequestDeviceToHost,
+        BmRequestToDevice,
+        0x45,
+        0x0000,
+        0x0002
+    );
+
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(
+        &memoryDescriptor,
+        buffer,
+        sizeof(buffer)
+    );
+
+    WDF_REQUEST_SEND_OPTIONS_INIT(
+        &options,
+        WDF_REQUEST_SEND_OPTION_TIMEOUT
+    );
+
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(
+        &options,
+        WDF_REL_TIMEOUT_IN_MS(500)
+    );
+
+    status = WdfUsbTargetDeviceSendControlTransferSynchronously(
+        context->UsbDevice,
+        NULL,
+        &options,
+        &setupPacket,
+        &memoryDescriptor,
+        &bytesTransferred
+    );
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "Carrier poll: Status=0x%08X Bytes=%u Data=%02X %02X %02X %02X",
+        (unsigned int)status,
+        (unsigned int)bytesTransferred,
+        (unsigned int)buffer[0],
+        (unsigned int)buffer[1],
+        (unsigned int)buffer[2],
+        (unsigned int)buffer[3]
+    );
+    if (NT_SUCCESS(status) && bytesTransferred == 4) {
+
+        LONG newCarrier;
+        LONG previousCarrier;
+
+        if (buffer[1] == 0x04) {
+            newCarrier = 1;
+        }
+        else if (buffer[1] == 0x03) {
+            newCarrier = 0;
+        }
+        else {
+            goto Exit;
+        }
+
+        previousCarrier = InterlockedExchange(
+            &context->CarrierUp,
+            newCarrier
+        );
+
+        if (previousCarrier != newCarrier) {
+
+            TraceEvents(
+                TRACE_LEVEL_INFORMATION,
+                TRACE_DEVICE,
+                "Carrier transition: %u -> %u",
+                (unsigned int)previousCarrier,
+                (unsigned int)newCarrier
+            );
+
+            if (context->Adapter != NULL) {
+                AppleUsbEthernetUpdateLinkState(context);
+            }
+        }
+    }
+Exit:
+
+    InterlockedExchange(&context->CarrierPollBusy, 0);
+}
+
+
+NTSTATUS
+AppleEvtDeviceD0Entry(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_POWER_DEVICE_STATE PreviousState
+)
+{
+    PDEVICE_CONTEXT context;
+
+    UNREFERENCED_PARAMETER(PreviousState);
+
+    context = DeviceGetContext(Device);
+
+    if (context->CarrierTimer != NULL) {
+
+        WdfTimerStart(
+            context->CarrierTimer,
+            WDF_REL_TIMEOUT_IN_MS(2000)
+        );
+    }
+
+    return STATUS_SUCCESS;
+}
+
+
+NTSTATUS
+AppleEvtDeviceD0Exit(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_POWER_DEVICE_STATE TargetState
+)
+{
+    PDEVICE_CONTEXT context;
+
+    UNREFERENCED_PARAMETER(TargetState);
+
+    context = DeviceGetContext(Device);
+
+    if (context->CarrierTimer != NULL) {
+        WdfTimerStop(context->CarrierTimer, TRUE);
+    }
+
+    return STATUS_SUCCESS;
 }
 NTSTATUS
 AppleUsbEthernetCreateDevice(
@@ -1299,6 +1460,8 @@ AppleUsbEthernetCreateDevice(
     NETADAPTER_INIT* adapterInit;
     NET_ADAPTER_DATAPATH_CALLBACKS datapathCallbacks;
     WDF_OBJECT_ATTRIBUTES adapterAttributes;
+    WDF_TIMER_CONFIG timerConfig;
+    WDF_OBJECT_ATTRIBUTES timerAttributes;
     status = NetDeviceInitConfig(DeviceInit);
 
     if (!NT_SUCCESS(status)) {
@@ -1320,6 +1483,12 @@ AppleUsbEthernetCreateDevice(
 
     pnpCallbacks.EvtDeviceReleaseHardware =
         AppleUsbEthernetEvtDeviceReleaseHardware;
+
+    pnpCallbacks.EvtDeviceD0Entry =
+        AppleEvtDeviceD0Entry;
+
+    pnpCallbacks.EvtDeviceD0Exit =
+        AppleEvtDeviceD0Exit;
 
     WdfDeviceInitSetPnpPowerEventCallbacks(
         DeviceInit,
@@ -1358,7 +1527,31 @@ AppleUsbEthernetCreateDevice(
     deviceContext->Adapter = NULL;
     deviceContext->BulkInPipe = NULL;
     deviceContext->BulkOutPipe = NULL;
-    deviceContext->CarrierUp = FALSE;
+    InterlockedExchange(&deviceContext->CarrierUp, 0);
+    deviceContext->CarrierTimer = NULL;
+    deviceContext->CarrierPollBusy = 0;
+
+    WDF_TIMER_CONFIG_INIT_PERIODIC(
+        &timerConfig,
+        AppleEvtCarrierTimer,
+        2000
+    );
+
+    timerConfig.AutomaticSerialization = FALSE;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&timerAttributes);
+
+    timerAttributes.ParentObject = device;
+
+    status = WdfTimerCreate(
+        &timerConfig,
+        &timerAttributes,
+        &deviceContext->CarrierTimer
+    );
+
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
 
     ZeroMemory(
         deviceContext->MacAddress,
@@ -1653,6 +1846,10 @@ AppleUsbEthernetEvtDeviceReleaseHardware(
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     context = DeviceGetContext(Device);
+    
+    if (context->CarrierTimer != NULL) {
+        WdfTimerStop(context->CarrierTimer, TRUE);
+    }
 
     if (context->Adapter != NULL) {
 
@@ -1665,7 +1862,7 @@ AppleUsbEthernetEvtDeviceReleaseHardware(
         NetAdapterStop(context->Adapter);
     }
 
-    context->CarrierUp = FALSE;
+    InterlockedExchange(&context->CarrierUp, 0);
     context->BulkInPipe = NULL;
     context->BulkOutPipe = NULL;
 

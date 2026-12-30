@@ -35,7 +35,9 @@ typedef struct _DEVICE_CONTEXT
     WDFUSBPIPE BulkOutPipe;
 
     UCHAR MacAddress[6];
-    BOOLEAN CarrierUp;
+    volatile LONG CarrierUp;
+    WDFTIMER CarrierTimer;
+    volatile LONG CarrierPollBusy;
     SRWLOCK ReceiveFilterLock;
 
     NET_PACKET_FILTER_FLAGS ReceiveFilterFlags;
@@ -45,12 +47,19 @@ typedef struct _DEVICE_CONTEXT
     UCHAR MulticastAddresses[APPLE_MAX_MULTICAST_ADDRESSES][6];
 
 } DEVICE_CONTEXT, * PDEVICE_CONTEXT;
+static __inline BOOLEAN
+AppleUsbEthernetIsCarrierUp(
+    _In_ PDEVICE_CONTEXT Context
+)
+{
+    return InterlockedCompareExchange(
+        &Context->CarrierUp,
+        0,
+        0
+    ) != 0;
+}
 
-//
-// This macro will generate an inline function called DeviceGetContext
-// which will be used to get a pointer to the device context memory
-// in a type safe manner.
-//
+
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
 typedef struct _APPLE_ADAPTER_CONTEXT
 {
