@@ -98,6 +98,156 @@ AppleUsbEthernetReadMacAddress(
 
     return STATUS_SUCCESS;
 }
+static USHORT
+AppleUsbEthernetReadLe16(
+    _In_reads_(2) const UCHAR* Buffer
+)
+{
+    return (USHORT)(
+        (USHORT)Buffer[0] |
+        ((USHORT)Buffer[1] << 8)
+        );
+}
+
+
+static NTSTATUS
+AppleUsbEthernetInspectNcm(
+    _In_reads_bytes_(Length) const UCHAR* Buffer,
+    _In_ ULONG Length
+)
+{
+    ULONG headerLength;
+    ULONG sequence;
+    ULONG blockLength;
+    ULONG ndpOffset;
+    ULONG ndpLength;
+    ULONG frameCount = 0;
+    ULONG limit;
+
+    if (Length < 108) {
+        return STATUS_DEVICE_DATA_ERROR;
+    }
+
+    if (Buffer[0] != 0x4E ||
+        Buffer[1] != 0x43 ||
+        Buffer[2] != 0x4D ||
+        Buffer[3] != 0x48) {
+
+        return STATUS_DEVICE_DATA_ERROR;
+    }
+
+    headerLength = AppleUsbEthernetReadLe16(Buffer + 4);
+    sequence = AppleUsbEthernetReadLe16(Buffer + 6);
+    blockLength = AppleUsbEthernetReadLe16(Buffer + 8);
+    ndpOffset = AppleUsbEthernetReadLe16(Buffer + 10);
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "NCM header: Length=%u Sequence=%u Block=%u NDP=%u",
+        (unsigned int)headerLength,
+        (unsigned int)sequence,
+        (unsigned int)blockLength,
+        (unsigned int)ndpOffset
+    );
+
+    if (headerLength != 12 || ndpOffset != 12) {
+        return STATUS_DEVICE_DATA_ERROR;
+    }
+
+    limit = Length;
+
+    if (blockLength != 0) {
+
+        if (blockLength < 108 || blockLength > Length) {
+            return STATUS_DEVICE_DATA_ERROR;
+        }
+
+        limit = blockLength;
+    }
+
+    //
+    // Validate NCM0 datagram pointer table.
+    //
+    if (Buffer[12] != 0x4E ||
+        Buffer[13] != 0x43 ||
+        Buffer[14] != 0x4D ||
+        Buffer[15] != 0x30) {
+
+        return STATUS_DEVICE_DATA_ERROR;
+    }
+
+    ndpLength = AppleUsbEthernetReadLe16(Buffer + 16);
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "NCM0 table length=%u",
+        (unsigned int)ndpLength
+    );
+
+    //
+    // Inspect the fixed Apple datagram pointer area.
+    //
+    for (ULONG i = 0; i < 22; i++) {
+
+        ULONG entry = 20 + i * 4;
+
+        ULONG frameOffset =
+            AppleUsbEthernetReadLe16(Buffer + entry);
+
+        ULONG frameLength =
+            AppleUsbEthernetReadLe16(Buffer + entry + 2);
+
+        ULONG etherType;
+        const UCHAR* frame;
+
+        if (frameOffset == 0 && frameLength == 0) {
+
+            TraceEvents(
+                TRACE_LEVEL_INFORMATION,
+                TRACE_DEVICE,
+                "NCM inspection complete: %u Ethernet frames",
+                (unsigned int)frameCount
+            );
+
+            return STATUS_SUCCESS;
+        }
+
+        if (frameOffset < 108 ||
+            frameOffset >= limit ||
+            frameLength < 14 ||
+            frameLength > limit - frameOffset) {
+
+            TraceEvents(
+                TRACE_LEVEL_ERROR,
+                TRACE_DEVICE,
+                "Invalid Ethernet datagram boundaries"
+            );
+
+            return STATUS_DEVICE_DATA_ERROR;
+        }
+
+        frame = Buffer + frameOffset;
+
+        etherType =
+            ((ULONG)frame[12] << 8) | frame[13];
+
+        frameCount++;
+
+        TraceEvents(
+            TRACE_LEVEL_INFORMATION,
+            TRACE_DEVICE,
+            "Ethernet frame=%u Offset=%u Length=%u EtherType=0x%04X",
+            (unsigned int)frameCount,
+            (unsigned int)frameOffset,
+            (unsigned int)frameLength,
+            (unsigned int)etherType
+        );
+    }
+
+    return STATUS_DEVICE_DATA_ERROR;
+}
 static NTSTATUS
 AppleUsbEthernetProbeRx(
     _In_ WDFUSBPIPE BulkInPipe
@@ -209,6 +359,18 @@ AppleUsbEthernetProbeRx(
                     TRACE_LEVEL_INFORMATION,
                     TRACE_DEVICE,
                     "NCM transfer block signature detected"
+                );
+
+                status = AppleUsbEthernetInspectNcm(
+                    buffer,
+                    bytesRead
+                );
+
+                TraceEvents(
+                    TRACE_LEVEL_INFORMATION,
+                    TRACE_DEVICE,
+                    "NCM inspection status: 0x%08X",
+                    (unsigned int)status
                 );
 
                 break;
