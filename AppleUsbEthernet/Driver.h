@@ -16,6 +16,8 @@ Environment:
 
 #include <windows.h>
 #include <wdf.h>
+#include <usb.h>
+#include <wdfusb.h>
 #include <initguid.h>
 
 #include "device.h"

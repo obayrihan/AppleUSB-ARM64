@@ -24,9 +24,10 @@ EXTERN_C_START
 //
 typedef struct _DEVICE_CONTEXT
 {
-    ULONG PrivateDeviceData;  // just a placeholder
+    ULONG PrivateDeviceData;
+    WDFUSBDEVICE UsbDevice;
 
-} DEVICE_CONTEXT, *PDEVICE_CONTEXT;
+} DEVICE_CONTEXT, * PDEVICE_CONTEXT;
 
 //
 // This macro will generate an inline function called DeviceGetContext
@@ -42,5 +43,11 @@ NTSTATUS
 AppleUsbEthernetCreateDevice(
     _Inout_ PWDFDEVICE_INIT DeviceInit
     );
+
+EVT_WDF_DEVICE_PREPARE_HARDWARE
+AppleUsbEthernetEvtDevicePrepareHardware;
+
+EVT_WDF_DEVICE_RELEASE_HARDWARE
+AppleUsbEthernetEvtDeviceReleaseHardware;
 
 EXTERN_C_END
