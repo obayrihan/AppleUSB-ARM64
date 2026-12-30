@@ -99,6 +99,7 @@ AppleUsbEthernetReadMacAddress(
     CopyMemory(MacAddress, buffer, 6);
     return STATUS_SUCCESS;
 }
+#if 0 // Previous USB transport diagnostics
 static USHORT
 AppleUsbEthernetReadLe16(
     _In_reads_(2) const UCHAR* Buffer
@@ -747,13 +748,15 @@ AppleUsbEthernetSendDhcpDiscover(
 
     return status;
 }
+#endif
+
 static NTSTATUS
 AppleUsbEthernetInitializeDataPath(
-    _In_ WDFUSBDEVICE UsbDevice,
-    _In_ WDFUSBINTERFACE UsbInterface,
-    _In_reads_(6) const UCHAR* MacAddress
+    _Inout_ PDEVICE_CONTEXT Context,
+    _In_ WDFUSBINTERFACE UsbInterface
 )
 {
+    WDFUSBDEVICE UsbDevice = Context->UsbDevice;
     WDF_USB_CONTROL_SETUP_PACKET setupPacket;
     WDF_REQUEST_SEND_OPTIONS options;
     WDF_USB_INTERFACE_SELECT_SETTING_PARAMS settingParams;
@@ -1005,39 +1008,16 @@ AppleUsbEthernetInitializeDataPath(
         "Carrier active: %u",
         (unsigned int)carrierUp
     );
-    status = AppleUsbEthernetProbeRx(
-        bulkInPipe,
-        MacAddress,
-        FALSE
-    );
+    Context->BulkInPipe = bulkInPipe;
+    Context->BulkOutPipe = bulkOutPipe;
+    Context->CarrierUp = carrierUp;
+
     TraceEvents(
         TRACE_LEVEL_INFORMATION,
         TRACE_DEVICE,
-        "RX probe completed: 0x%08X",
-        (unsigned int)status
+        "USB data path ready for Windows network queues"
     );
-    if (carrierUp) {
 
-        status = AppleUsbEthernetSendDhcpDiscover(
-            bulkOutPipe,
-            MacAddress
-        );
-
-        if (NT_SUCCESS(status)) {
-
-            status = AppleUsbEthernetProbeRx(
-                bulkInPipe,
-                MacAddress,
-                TRUE
-            );
-            TraceEvents(
-                TRACE_LEVEL_INFORMATION,
-                TRACE_DEVICE,
-                "Post-transmission RX status: 0x%08X",
-                (unsigned int)status
-            );
-        }
-    }
     return STATUS_SUCCESS;
 }
 static VOID
@@ -1106,6 +1086,43 @@ AppleUsbEthernetConfigureAdapter(
         "Network adapter capabilities configured"
     );
 }
+static VOID
+AppleUsbEthernetUpdateLinkState(
+    _In_ PDEVICE_CONTEXT Context
+)
+{
+    NET_ADAPTER_LINK_STATE linkState;
+
+    if (Context->CarrierUp) {
+
+        NET_ADAPTER_LINK_STATE_INIT(
+            &linkState,
+            480000000ULL,
+            MediaConnectStateConnected,
+            MediaDuplexStateFull,
+            NetAdapterPauseFunctionTypeUnsupported,
+            NetAdapterAutoNegotiationFlagNone
+        );
+    }
+    else {
+
+        NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(
+            &linkState
+        );
+    }
+
+    NetAdapterSetLinkState(
+        Context->Adapter,
+        &linkState
+    );
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "Network link state updated: Carrier=%u",
+        (unsigned int)Context->CarrierUp
+    );
+}
 NTSTATUS
 AppleUsbEthernetCreateDevice(
     _Inout_ PWDFDEVICE_INIT DeviceInit
@@ -1117,6 +1134,8 @@ AppleUsbEthernetCreateDevice(
     WDFDEVICE device;
     NTSTATUS status;
     NETADAPTER_INIT* adapterInit;
+    NET_ADAPTER_DATAPATH_CALLBACKS datapathCallbacks;
+    WDF_OBJECT_ATTRIBUTES adapterAttributes;
     status = NetDeviceInitConfig(DeviceInit);
 
     if (!NT_SUCCESS(status)) {
@@ -1178,11 +1197,28 @@ AppleUsbEthernetCreateDevice(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    NET_ADAPTER_DATAPATH_CALLBACKS_INIT(
+        &datapathCallbacks,
+        AppleEvtCreateTxQueue,
+        AppleEvtCreateRxQueue
+    );
+
+    NetAdapterInitSetDatapathCallbacks(
+        adapterInit,
+        &datapathCallbacks
+    );
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(
+        &adapterAttributes,
+        APPLE_ADAPTER_CONTEXT
+    );
+
     status = NetAdapterCreate(
         adapterInit,
-        WDF_NO_OBJECT_ATTRIBUTES,
+        &adapterAttributes,
         &deviceContext->Adapter
     );
+
 
     NetAdapterInitFree(adapterInit);
 
@@ -1197,7 +1233,9 @@ AppleUsbEthernetCreateDevice(
 
         return status;
     }
-
+    AppleAdapterGetContext(
+        deviceContext->Adapter
+    )->DeviceContext = deviceContext;
     TraceEvents(
         TRACE_LEVEL_INFORMATION,
         TRACE_DEVICE,
@@ -1364,31 +1402,59 @@ AppleUsbEthernetEvtDevicePrepareHardware(
                 "MAC discovery completed with status 0x%08X",
                 (unsigned int)status
             );
-            if (NT_SUCCESS(status)) {
-                CopyMemory(
-                    context->MacAddress,
-                    macAddress,
-                    6
-                );
-
-                AppleUsbEthernetConfigureAdapter(
-                    context->Adapter,
-                    context->MacAddress
-                );
-                status = AppleUsbEthernetInitializeDataPath(
-                    context->UsbDevice,
-                    usbInterface,
-                    macAddress
-                );
-
-                TraceEvents(
-                    TRACE_LEVEL_INFORMATION,
-                    TRACE_DEVICE,
-                    "Data path initialization status: 0x%08X",
-                    (unsigned int)status
-                );
+            if (!NT_SUCCESS(status)) {
+                return status;
             }
-            return STATUS_SUCCESS;
+
+            CopyMemory(
+                context->MacAddress,
+                macAddress,
+                6
+            );
+
+            status = AppleUsbEthernetInitializeDataPath(
+                context,
+                usbInterface
+            );
+
+            TraceEvents(
+                TRACE_LEVEL_INFORMATION,
+                TRACE_DEVICE,
+                "Data path initialization status: 0x%08X",
+                (unsigned int)status
+            );
+
+            if (!NT_SUCCESS(status)) {
+                return status;
+            }
+
+            AppleUsbEthernetConfigureAdapter(
+                context->Adapter,
+                context->MacAddress
+            );
+
+            AppleUsbEthernetUpdateLinkState(
+                context
+            );
+
+            TraceEvents(
+                TRACE_LEVEL_INFORMATION,
+                TRACE_DEVICE,
+                "Starting Windows network adapter"
+            );
+
+            status = NetAdapterStart(
+                context->Adapter
+            );
+
+            TraceEvents(
+                TRACE_LEVEL_INFORMATION,
+                TRACE_DEVICE,
+                "NetAdapterStart returned 0x%08X",
+                (unsigned int)status
+            );
+
+            return status;
         }
     }
 
@@ -1414,8 +1480,25 @@ AppleUsbEthernetEvtDeviceReleaseHardware(
 
     context = DeviceGetContext(Device);
 
+    if (context->Adapter != NULL) {
+
+        TraceEvents(
+            TRACE_LEVEL_INFORMATION,
+            TRACE_DEVICE,
+            "Stopping Windows network adapter"
+        );
+
+        NetAdapterStop(context->Adapter);
+    }
+
+    context->CarrierUp = FALSE;
+    context->BulkInPipe = NULL;
+    context->BulkOutPipe = NULL;
+
     if (context->UsbDevice != NULL) {
+
         WdfObjectDelete(context->UsbDevice);
+
         context->UsbDevice = NULL;
     }
 

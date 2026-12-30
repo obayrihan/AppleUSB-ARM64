@@ -24,6 +24,7 @@
   <ItemGroup>
     <ClCompile Include="Device.c" />
     <ClCompile Include="Driver.c" />
+    <ClCompile Include="NetQueues.c" />
     <ClCompile Include="Queue.c" />
   </ItemGroup>
   <ItemGroup>

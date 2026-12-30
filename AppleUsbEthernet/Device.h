@@ -43,6 +43,19 @@ typedef struct _DEVICE_CONTEXT
 // in a type safe manner.
 //
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
+typedef struct _APPLE_ADAPTER_CONTEXT
+{
+    PDEVICE_CONTEXT DeviceContext;
+
+} APPLE_ADAPTER_CONTEXT, * PAPPLE_ADAPTER_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(
+    APPLE_ADAPTER_CONTEXT,
+    AppleAdapterGetContext
+)
+
+EVT_NET_ADAPTER_CREATE_TXQUEUE AppleEvtCreateTxQueue;
+EVT_NET_ADAPTER_CREATE_RXQUEUE AppleEvtCreateRxQueue;
 
 //
 // Function to initialize the device and its callbacks
