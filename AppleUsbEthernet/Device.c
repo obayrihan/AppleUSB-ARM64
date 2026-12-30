@@ -99,6 +99,128 @@ AppleUsbEthernetReadMacAddress(
     return STATUS_SUCCESS;
 }
 static NTSTATUS
+AppleUsbEthernetProbeRx(
+    _In_ WDFUSBPIPE BulkInPipe
+)
+{
+    WDFMEMORY memory;
+    WDF_MEMORY_DESCRIPTOR memoryDescriptor;
+    WDF_REQUEST_SEND_OPTIONS options;
+
+    PVOID rawBuffer;
+    PUCHAR buffer;
+    ULONG bytesRead;
+    NTSTATUS status;
+
+    status = WdfMemoryCreate(
+        WDF_NO_OBJECT_ATTRIBUTES,
+        NonPagedPool,
+        0,
+        65536,
+        &memory,
+        &rawBuffer
+    );
+
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    buffer = (PUCHAR)rawBuffer;
+
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(
+        &memoryDescriptor,
+        buffer,
+        65536
+    );
+
+    WDF_REQUEST_SEND_OPTIONS_INIT(
+        &options,
+        WDF_REQUEST_SEND_OPTION_TIMEOUT
+    );
+
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(
+        &options,
+        WDF_REL_TIMEOUT_IN_MS(1000)
+    );
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "Starting USB receive probe"
+    );
+
+    for (ULONG attempt = 0; attempt < 4; attempt++) {
+
+        bytesRead = 0;
+
+        status = WdfUsbTargetPipeReadSynchronously(
+            BulkInPipe,
+            NULL,
+            &options,
+            &memoryDescriptor,
+            &bytesRead
+        );
+
+        TraceEvents(
+            TRACE_LEVEL_INFORMATION,
+            TRACE_DEVICE,
+            "RX attempt=%u Status=0x%08X Bytes=%u",
+            (unsigned int)(attempt + 1),
+            (unsigned int)status,
+            (unsigned int)bytesRead
+        );
+
+        if (!NT_SUCCESS(status)) {
+            continue;
+        }
+
+        if (bytesRead >= 4) {
+
+            TraceEvents(
+                TRACE_LEVEL_INFORMATION,
+                TRACE_DEVICE,
+                "RX header: %02X %02X %02X %02X",
+                (unsigned int)buffer[0],
+                (unsigned int)buffer[1],
+                (unsigned int)buffer[2],
+                (unsigned int)buffer[3]
+            );
+
+            if (bytesRead == 4 &&
+                buffer[0] == 0x00 &&
+                buffer[1] == 0x01) {
+
+                TraceEvents(
+                    TRACE_LEVEL_INFORMATION,
+                    TRACE_DEVICE,
+                    "Apple USB control frame received"
+                );
+
+                continue;
+            }
+
+            if (bytesRead >= 12 &&
+                buffer[0] == 0x4E &&
+                buffer[1] == 0x43 &&
+                buffer[2] == 0x4D &&
+                buffer[3] == 0x48) {
+
+                TraceEvents(
+                    TRACE_LEVEL_INFORMATION,
+                    TRACE_DEVICE,
+                    "NCM transfer block signature detected"
+                );
+
+                break;
+            }
+        }
+    }
+
+    WdfObjectDelete(memory);
+
+    return status;
+}
+static NTSTATUS
 AppleUsbEthernetInitializeDataPath(
     _In_ WDFUSBDEVICE UsbDevice,
     _In_ WDFUSBINTERFACE UsbInterface
@@ -116,6 +238,7 @@ AppleUsbEthernetInitializeDataPath(
 
     BOOLEAN bulkInFound = FALSE;
     BOOLEAN bulkOutFound = FALSE;
+    WDFUSBPIPE bulkInPipe = NULL;
     BOOLEAN carrierUp;
 
     //
@@ -254,6 +377,7 @@ AppleUsbEthernetInitializeDataPath(
 
             if (pipeInfo.EndpointAddress & 0x80) {
                 bulkInFound = TRUE;
+                bulkInPipe = pipe;
             }
             else {
                 bulkOutFound = TRUE;
@@ -351,7 +475,14 @@ AppleUsbEthernetInitializeDataPath(
         "Carrier active: %u",
         (unsigned int)carrierUp
     );
+    status = AppleUsbEthernetProbeRx(bulkInPipe);
 
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "RX probe completed: 0x%08X",
+        (unsigned int)status
+    );
     return STATUS_SUCCESS;
 }
 NTSTATUS
