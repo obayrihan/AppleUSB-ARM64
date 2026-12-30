@@ -1,5 +1,102 @@
 #include "driver.h"
 #include "device.tmh"
+static NTSTATUS
+AppleUsbEthernetReadMacAddress(
+    _In_ WDFUSBDEVICE UsbDevice
+)
+{
+    WDF_USB_CONTROL_SETUP_PACKET setupPacket;
+    WDF_MEMORY_DESCRIPTOR memoryDescriptor;
+    WDF_REQUEST_SEND_OPTIONS options;
+
+    UCHAR buffer[64] = { 0 };
+    ULONG bytesTransferred = 0;
+    NTSTATUS status;
+
+    WDF_USB_CONTROL_SETUP_PACKET_INIT_VENDOR(
+        &setupPacket,
+        BmRequestDeviceToHost,
+        BmRequestToDevice,
+        0x00,
+        0x0000,
+        0x0002
+    );
+
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(
+        &memoryDescriptor,
+        buffer,
+        sizeof(buffer)
+    );
+
+    WDF_REQUEST_SEND_OPTIONS_INIT(
+        &options,
+        WDF_REQUEST_SEND_OPTION_TIMEOUT
+    );
+
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(
+        &options,
+        WDF_REL_TIMEOUT_IN_MS(3000)
+    );
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "Requesting Apple USB Ethernet MAC address"
+    );
+
+    status = WdfUsbTargetDeviceSendControlTransferSynchronously(
+        UsbDevice,
+        NULL,
+        &options,
+        &setupPacket,
+        &memoryDescriptor,
+        &bytesTransferred
+    );
+
+    if (!NT_SUCCESS(status)) {
+
+        TraceEvents(
+            TRACE_LEVEL_ERROR,
+            TRACE_DEVICE,
+            "MAC request failed: 0x%08X",
+            (unsigned int)status
+        );
+
+        return status;
+    }
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "MAC request returned %u bytes",
+        (unsigned int)bytesTransferred
+    );
+
+    if (bytesTransferred != 6) {
+
+        TraceEvents(
+            TRACE_LEVEL_ERROR,
+            TRACE_DEVICE,
+            "Unexpected MAC response length"
+        );
+
+        return STATUS_DEVICE_DATA_ERROR;
+    }
+
+    TraceEvents(
+        TRACE_LEVEL_INFORMATION,
+        TRACE_DEVICE,
+        "MAC address: %02X:%02X:%02X:%02X:%02X:%02X",
+        (unsigned int)buffer[0],
+        (unsigned int)buffer[1],
+        (unsigned int)buffer[2],
+        (unsigned int)buffer[3],
+        (unsigned int)buffer[4],
+        (unsigned int)buffer[5]
+    );
+
+    return STATUS_SUCCESS;
+}
 
 NTSTATUS
 AppleUsbEthernetCreateDevice(
@@ -189,6 +286,17 @@ AppleUsbEthernetEvtDevicePrepareHardware(
                 TRACE_LEVEL_INFORMATION,
                 TRACE_DEVICE,
                 "Apple USB Ethernet interface validated"
+            );
+
+            status = AppleUsbEthernetReadMacAddress(
+                context->UsbDevice
+            );
+
+            TraceEvents(
+                TRACE_LEVEL_INFORMATION,
+                TRACE_DEVICE,
+                "MAC discovery completed with status 0x%08X",
+                (unsigned int)status
             );
 
             return STATUS_SUCCESS;
