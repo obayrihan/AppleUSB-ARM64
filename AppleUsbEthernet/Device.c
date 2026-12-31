@@ -1693,8 +1693,7 @@ AppleUsbEthernetEvtDevicePrepareHardware(
     //
     // Restrict this experimental driver to the tested iPad.
     //
-    if (descriptor.idVendor != 0x05AC ||
-        descriptor.idProduct != 0x12AB) {
+    if (descriptor.idVendor != 0x05AC) {
 
         TraceEvents(
             TRACE_LEVEL_ERROR,
