@@ -172,7 +172,135 @@ static void PrintTimestamp()
 }
 
 // Compare the latest device snapshot with the previous one.
+static void RunConfigurator()
+{
+    WCHAR modulePath[32768] = {};
 
+    DWORD length = GetModuleFileNameW(
+        nullptr,
+        modulePath,
+        static_cast<DWORD>(_countof(modulePath))
+    );
+
+    if (length == 0 || length >= _countof(modulePath)) {
+
+        wprintf(L"Unable to resolve executable path.\n");
+        return;
+    }
+
+    std::wstring directory(modulePath, length);
+
+    size_t separator = directory.find_last_of(L"\\/");
+
+    if (separator == std::wstring::npos) {
+        return;
+    }
+
+    directory.resize(separator);
+
+    std::wstring executable =
+        directory + L"\\AppleUsbConfigurator.exe";
+
+    if (GetFileAttributesW(executable.c_str()) ==
+        INVALID_FILE_ATTRIBUTES) {
+
+        wprintf(
+            L"Configurator not found: %ls\n",
+            executable.c_str()
+        );
+
+        return;
+    }
+
+    std::wstring commandLine =
+        L"\"" + executable + L"\" --scan";
+
+    STARTUPINFOW startup = {};
+    startup.cb = sizeof(startup);
+
+    PROCESS_INFORMATION process = {};
+
+    if (WaitForSingleObject(StopEvent, 0) ==
+        WAIT_OBJECT_0) {
+        return;
+    }
+
+    PrintTimestamp();
+    wprintf(L"Launching AppleUsbConfigurator...\n\n");
+    fflush(stdout);
+
+    BOOL started = CreateProcessW(
+        executable.c_str(),
+        commandLine.data(),
+        nullptr,
+        nullptr,
+        FALSE,
+        0,
+        nullptr,
+        directory.c_str(),
+        &startup,
+        &process
+    );
+
+    if (!started) {
+
+        wprintf(
+            L"Configurator launch failed: %lu\n",
+            GetLastError()
+        );
+
+        return;
+    }
+
+    CloseHandle(process.hThread);
+
+    HANDLE events[] = {
+        StopEvent,
+        process.hProcess
+    };
+
+    DWORD result = WaitForMultipleObjects(
+        2,
+        events,
+        FALSE,
+        60000
+    );
+
+    if (result == WAIT_OBJECT_0 + 1) {
+
+        DWORD exitCode = 0;
+
+        if (GetExitCodeProcess(
+            process.hProcess,
+            &exitCode
+        )) {
+
+            wprintf(
+                L"\nConfigurator exit code: %lu\n",
+                exitCode
+            );
+        }
+    }
+    else {
+
+        wprintf(L"\nConfigurator interrupted or timed out.\n");
+
+        // Safe only because this invocation is read-only.
+        if (!TerminateProcess(process.hProcess, 1) ||
+            WaitForSingleObject(
+                process.hProcess, 5000
+            ) != WAIT_OBJECT_0) {
+
+            wprintf(L"Configurator shutdown not confirmed.\n");
+
+            SetEvent(StopEvent);
+        }
+    }
+
+    CloseHandle(process.hProcess);
+
+    fflush(stdout);
+}
 static void ProcessDeviceChanges(
     std::set<std::wstring>& previous
 )
@@ -186,6 +314,8 @@ static void ProcessDeviceChanges(
         return;
     }
 
+    bool newDeviceDetected = false;
+
     for (const auto& id : current) {
 
         if (previous.find(id) == previous.end()) {
@@ -197,6 +327,8 @@ static void ProcessDeviceChanges(
                 L"Instance ID: %ls\n\n",
                 id.c_str()
             );
+
+            newDeviceDetected = true;
         }
     }
 
@@ -217,12 +349,16 @@ static void ProcessDeviceChanges(
     previous.swap(current);
 
     fflush(stdout);
+
+    if (newDeviceDetected) {
+        RunConfigurator();
+    }
 }
 
 int wmain()
 {
     wprintf(L"========================================\n");
-    wprintf(L"AppleUsbService v0.1\n");
+    wprintf(L"AppleUsbService v0.2\n");
     wprintf(L"Native ARM64 USB Device Monitor\n");
     wprintf(L"Read-only diagnostic mode\n");
     wprintf(L"========================================\n\n");
