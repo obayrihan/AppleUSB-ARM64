@@ -24,7 +24,17 @@ static const GUID UsbDeviceGuid =
 static HANDLE StopEvent = nullptr;
 static HANDLE DeviceChangeEvent = nullptr;
 static std::wstring BackupDirectory;
+// Versioned switches prevent an old configurator from masquerading as
+// a verified successful scan. Keep these values in sync with CheckCode.
 static constexpr DWORD ConfigurationRequired = 10;
+static constexpr DWORD NoAppleDevice = 11;
+static constexpr DWORD DiscoveryFailed = 12;
+static constexpr DWORD RegistryFailed = 13;
+static constexpr DWORD PermissionDenied = 14;
+static constexpr DWORD ManualReview = 15;
+static constexpr DWORD Applied = 20;
+static constexpr DWORD Cancelled = 21;
+static constexpr DWORD ApplyFailed = 22;
 static constexpr DWORD LaunchFailed = 0xFFFFFFFFu;
 static constexpr wchar_t ServiceName[] = L"AppleUsbService";
 static bool ServiceMode = false;
@@ -49,7 +59,7 @@ static bool OpenServiceLog()
     BY_HANDLE_FILE_INFORMATION info = {};
     if (!GetFileInformationByHandle(LogFile, &info) ||
         (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT |
-            FILE_ATTRIBUTE_DIRECTORY))) {
+                                  FILE_ATTRIBUTE_DIRECTORY))) {
         CloseHandle(LogFile);
         LogFile = INVALID_HANDLE_VALUE;
         return false;
@@ -81,7 +91,7 @@ static void Log(const wchar_t* format, ...)
     std::wstring line = std::wstring(stamp) + message;
     if (line.empty() || line.back() != L'\n') line += L"\n";
     // Each log call writes one UTF-8 record. Child diagnostics are not
-    // redirected here: the service records their exit code only.
+    // redirected here: the service records categorized results without identifiers.
     int n = WideCharToMultiByte(CP_UTF8, 0, line.data(),
         static_cast<int>(line.size()), nullptr, 0, nullptr, nullptr);
     if (n <= 0) return;
@@ -105,9 +115,9 @@ static bool ReportStatusLocked(DWORD state, DWORD error = ERROR_SUCCESS)
     Status.dwWin32ExitCode = error;
     Status.dwServiceSpecificExitCode = 0;
     Status.dwCheckPoint = (state == SERVICE_START_PENDING ||
-        state == SERVICE_STOP_PENDING) ? 1 : 0;
+                          state == SERVICE_STOP_PENDING) ? 1 : 0;
     Status.dwWaitHint = state == SERVICE_START_PENDING ? 15000 :
-        state == SERVICE_STOP_PENDING ? 20000 : 0;
+                        state == SERVICE_STOP_PENDING ? 20000 : 0;
     return SetServiceStatus(StatusHandle, &Status) != FALSE;
 }
 
@@ -328,10 +338,10 @@ static DWORD RunConfigurator(const std::wstring& backupPath)
         if (backupPath.find(L'"') != std::wstring::npos) {
             return LaunchFailed;
         }
-        commandLine += L" --apply \"" + backupPath + L"\"";
+        commandLine += L" --apply-v2 \"" + backupPath + L"\"";
     }
     else {
-        commandLine += L" --check";
+        commandLine += L" --check-v2";
     }
 
     STARTUPINFOW startup = {};
@@ -345,7 +355,7 @@ static DWORD RunConfigurator(const std::wstring& backupPath)
     }
 
     PrintTimestamp();
-    Log(L"Launching AppleUsbConfigurator %ls...\n", apply ? L"--apply" : L"--check");
+    Log(L"Launching AppleUsbConfigurator %ls...\n", apply ? L"--apply-v2" : L"--check-v2");
     if (apply) {
         Log(L"Review the separate authorization console.\n");
         Log(L"Backup destination: %ls\n", backupPath.c_str());
@@ -435,20 +445,40 @@ static bool InspectAndConfigure()
 {
     DWORD result = RunConfigurator(L"");
     if (result != ConfigurationRequired) {
-        if (result == 0) {
-            Log(L"No actionable configuration change.\n");
+        switch (result) {
+        case 0:
+            Log(L"Configuration check: all detected Apple devices verified; already configured.\n");
+            break;
+        case NoAppleDevice:
+            Log(L"Configuration check: no Apple device found during scan.\n");
+            break;
+        case DiscoveryFailed:
+            Log(L"Configuration check: USB discovery incomplete or descriptor read failed.\n");
+            break;
+        case RegistryFailed:
+            Log(L"Configuration check: registry or device identity inspection not confirmed.\n");
+            break;
+        case PermissionDenied:
+            Log(L"Configuration check: access denied during USB or registry inspection.\n");
+            break;
+        case ManualReview:
+            Log(L"Configuration check: unsupported or ambiguous state; manual review required.\n");
+            break;
+        case LaunchFailed:
+            Log(L"Configuration check: process failed, interrupted or timed out.\n");
+            break;
+        default:
+            Log(L"Configuration check: unexpected result %lu; verify configurator version.\n", result);
+            break;
         }
-        else {
-            Log(L"Configuration check did not authorize an offer. No changes made.\n");
-        }
-        if (!ServiceMode) fflush(stdout);
+        Log(L"No changes made.\n");
         return false;
     }
 
     Log(L"Eligible configuration change detected.\n");
     if (ServiceMode || BackupDirectory.empty()) {
         Log(ServiceMode ? L"Read-only service: configuration requires separate user authorization.\n"
-            : L"Read-only mode. Restart with --interactive to offer configuration.\n");
+                        : L"Read-only mode. Restart with --interactive to offer configuration.\n");
         if (!ServiceMode) fflush(stdout);
         return false;
     }
@@ -463,14 +493,20 @@ static bool InspectAndConfigure()
     // The configurator scans again, validates identity and registry state,
     // prompts for APPLY, requires disconnection, and creates its own backup.
     result = RunConfigurator(backup);
-    if (result == 0) {
+    if (result == Applied) {
         Log(L"Registry apply reported successful. Reconnect device to verify USB state.\n");
         Log(L"Keep backup: %ls\n", backup.c_str());
         if (!ServiceMode) fflush(stdout);
         return true;
     }
 
-    Log(L"Apply not confirmed (exit %lu). Review the console and backup before retrying.\n", result);
+    if (result == Cancelled) {
+        Log(L"Configuration cancelled; no registry changes made.\n");
+    } else if (result == ApplyFailed) {
+        Log(L"Configuration apply failed or was refused. Review the console and backup before retrying.\n");
+    } else {
+        Log(L"Apply not confirmed (exit %lu). Review the console and backup before retrying.\n", result);
+    }
     if (!ServiceMode) fflush(stdout);
     return false;
 }
@@ -575,8 +611,7 @@ static int RunMonitor()
             CM_Unregister_Notification(notification);
             return 1;
         }
-    }
-    else {
+    } else {
         Log(L"Press Ctrl+C to stop.\n\n");
     }
 
@@ -659,13 +694,11 @@ static void WINAPI ServiceMain(DWORD, LPWSTR*)
     BackupDirectory.clear();  // No consent or registry writes in session 0.
     if (!OpenServiceLog()) {
         error = ERROR_OPEN_FAILED;
-    }
-    else if (!CreateMonitorEvents()) {
+    } else if (!CreateMonitorEvents()) {
         error = ERROR_NOT_ENOUGH_MEMORY;
-    }
-    else {
-        Log(L"AppleUsbService v0.4 - read-only Windows service.\n");
-        Log(L"Only --check may run. No automatic registry modification.\n");
+    } else {
+        Log(L"AppleUsbService v0.5 - read-only Windows service.\n");
+        Log(L"Only --check-v2 may run. No automatic registry modification.\n");
         if (RunMonitor() != 0) error = ERROR_GEN_FAILURE;
     }
     if (LogFile != INVALID_HANDLE_VALUE) {
@@ -684,8 +717,8 @@ int wmain(int argc, wchar_t* argv[])
     if (argc == 2 && wcscmp(argv[1], L"--service") == 0) {
         ServiceMode = true;
         SERVICE_TABLE_ENTRYW table[] = {
-            { const_cast<LPWSTR>(ServiceName), ServiceMain },
-            { nullptr, nullptr }
+            {const_cast<LPWSTR>(ServiceName), ServiceMain},
+            {nullptr, nullptr}
         };
         if (!StartServiceCtrlDispatcherW(table)) {
             fwprintf(stderr, L"Service dispatcher failed: %lu. "
@@ -726,7 +759,7 @@ int wmain(int argc, wchar_t* argv[])
 
 
     Log(L"========================================\n");
-    Log(L"AppleUsbService v0.4\n");
+    Log(L"AppleUsbService v0.5\n");
     Log(L"Native ARM64 USB Device Monitor\n");
     Log(L"%ls\n", BackupDirectory.empty()
         ? L"Read-only diagnostic mode"

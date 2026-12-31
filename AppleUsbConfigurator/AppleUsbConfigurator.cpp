@@ -28,6 +28,41 @@ constexpr UCHAR APPLE_ETHERNET_SUBCLASS = 0xFD;
 constexpr UCHAR APPLE_ETHERNET_PROTOCOL = 0x01;
 
 
+// Protocol v2: no success is inferred from an empty plan.
+// --check and --check-v2 use the same result codes. --apply preserves its
+// legacy exit codes; --apply-v2 exposes explicit success/cancel/failure.
+enum CheckCode : int {
+    Configured = 0,
+    ConfigurationRequired = 10,
+    NoAppleDevice = 11,
+    DiscoveryFailed = 12,
+    RegistryFailed = 13,
+    PermissionDenied = 14,
+    ManualReview = 15,
+    Applied = 20,
+    Cancelled = 21,
+    ApplyFailed = 22
+};
+
+static bool discoveryIncomplete = false;
+static bool discoveryAccessDenied = false;
+static std::vector<CheckCode> deviceResults;
+
+static void RecordDiscoveryError(DWORD error)
+{
+    discoveryIncomplete = true;
+    if (error == ERROR_ACCESS_DENIED || error == ERROR_PRIVILEGE_NOT_HELD)
+        discoveryAccessDenied = true;
+}
+
+static CheckCode RegistryError(LSTATUS error)
+{
+    return (error == ERROR_ACCESS_DENIED || error == ERROR_PRIVILEGE_NOT_HELD)
+        ? PermissionDenied : RegistryFailed;
+}
+
+static bool SafeParentId(const std::wstring& id);
+
 // Retrieve configuration descriptor by index.
 
 static bool ReadConfiguration(
@@ -75,10 +110,9 @@ static bool ReadConfiguration(
     );
 
     if (!success) {
-        printf(
-            "Descriptor request failed: %lu\n",
-            GetLastError()
-        );
+        DWORD error = GetLastError();
+        RecordDiscoveryError(error);
+        printf("Descriptor request failed: %lu\n", error);
 
         return false;
     }
@@ -397,10 +431,9 @@ static std::wstring GetUsbDriverKey(
     );
 
     if (!success) {
-        printf(
-            "Driver key query failed: %lu\n",
-            GetLastError()
-        );
+        DWORD error = GetLastError();
+        RecordDiscoveryError(error);
+        printf("Driver key query failed: %lu\n", error);
 
         return {};
     }
@@ -452,6 +485,7 @@ static std::wstring FindDeviceInstanceId(
     );
 
     if (devices == INVALID_HANDLE_VALUE) {
+        RecordDiscoveryError(GetLastError());
         return {};
     }
 
@@ -469,9 +503,9 @@ static std::wstring FindDeviceInstanceId(
             i,
             &info
         )) {
-            enumerationComplete =
-                GetLastError() == ERROR_NO_MORE_ITEMS;
-
+            DWORD error = GetLastError();
+            enumerationComplete = error == ERROR_NO_MORE_ITEMS;
+            if (!enumerationComplete) RecordDiscoveryError(error);
             break;
         }
 
@@ -532,184 +566,100 @@ static std::wstring FindDeviceInstanceId(
 
     return result;
 }
-static void InspectRegistryStatus(
+// Read only the exact registry state understood by the existing apply path.
+// Unknown filter lists are deliberately not eligible for automation.
+struct RegistryInspection {
+    CheckCode Code = RegistryFailed;
+    DWORD Index = 0;
+    bool AppleFilter = false;
+};
+
+static RegistryInspection InspectRegistryStatus(
     const std::wstring& instanceId,
     USHORT productId
 )
 {
-    if (instanceId.empty()) {
-        printf("Registry inspection skipped\n");
-        return;
-    }
-
+    RegistryInspection state;
     WCHAR expectedPrefix[64] = {};
+    swprintf_s(expectedPrefix, L"USB\\VID_05AC&PID_%04X\\",
+        static_cast<unsigned int>(productId));
 
-    swprintf_s(
-        expectedPrefix,
-        L"USB\\VID_05AC&PID_%04X\\",
-        static_cast<unsigned int>(productId)
-    );
-
-    if (_wcsnicmp(
-        instanceId.c_str(),
-        expectedPrefix,
-        wcslen(expectedPrefix)
-    ) != 0) {
-
-        printf("Unexpected parent device identity\n");
-        return;
+    if (!SafeParentId(instanceId) ||
+        _wcsnicmp(instanceId.c_str(), expectedPrefix,
+            wcslen(expectedPrefix)) != 0) {
+        printf("Registry inspection: device identity not verified\n");
+        return state;
     }
 
-    std::wstring parentPath =
-        L"SYSTEM\\CurrentControlSet\\Enum\\";
-
-    parentPath += instanceId;
-
-    HKEY parentKey = nullptr;
-
-    LSTATUS result = RegOpenKeyExW(
-        HKEY_LOCAL_MACHINE,
-        parentPath.c_str(),
-        0,
-        KEY_QUERY_VALUE,
-        &parentKey
-    );
-
+    const std::wstring parentPath =
+        L"SYSTEM\\CurrentControlSet\\Enum\\" + instanceId;
+    HKEY parent = nullptr;
+    LSTATUS result = RegOpenKeyExW(HKEY_LOCAL_MACHINE, parentPath.c_str(),
+        0, KEY_QUERY_VALUE, &parent);
     if (result != ERROR_SUCCESS) {
-
-        printf(
-            "Cannot open parent registry key: %ld\n",
-            result
-        );
-
-        return;
+        printf("Cannot open parent registry key: %ld\n", result);
+        state.Code = RegistryError(result);
+        return state;
     }
+
+    // Always close the handle, even on a failed property query.
+    auto finish = [&](CheckCode code) {
+        RegCloseKey(parent);
+        printf("-----------------------\n\n");
+        state.Code = code;
+        return state;
+    };
 
     printf("\n--- Registry status ---\n");
-
     WCHAR service[256] = {};
     DWORD size = sizeof(service);
-
-    result = RegGetValueW(
-        parentKey,
-        nullptr,
-        L"Service",
-        RRF_RT_REG_SZ,
-        nullptr,
-        service,
-        &size
-    );
-
-    if (result == ERROR_SUCCESS) {
-
-        printf("Parent service: %ls\n", service);
+    result = RegGetValueW(parent, nullptr, L"Service", RRF_RT_REG_SZ,
+        nullptr, service, &size);
+    if (result != ERROR_SUCCESS) {
+        printf("Parent service query failed: %ld\n", result);
+        return finish(RegistryError(result));
+    }
+    printf("Parent service: %ls\n", service);
+    if (_wcsicmp(service, L"usbccgp") != 0) {
+        printf("Unsupported parent service\n");
+        return finish(ManualReview);
     }
 
-    DWORD configuration = 0;
-    size = sizeof(configuration);
-
-    result = RegGetValueW(
-        parentKey,
-        L"Device Parameters",
-        L"OriginalConfigurationValue",
-        RRF_RT_REG_DWORD,
-        nullptr,
-        &configuration,
-        &size
-    );
-
-    if (result == ERROR_SUCCESS) {
-
-        printf(
-            "Registry configuration: %lu\n",
-            configuration
-        );
+    size = sizeof(state.Index);
+    result = RegGetValueW(parent, L"Device Parameters",
+        L"OriginalConfigurationValue", RRF_RT_REG_DWORD,
+        nullptr, &state.Index, &size);
+    if (result != ERROR_SUCCESS || size != sizeof(state.Index)) {
+        printf("Registry configuration query failed or invalid: %ld\n", result);
+        return finish(RegistryError(result));
     }
-    else if (result == ERROR_FILE_NOT_FOUND) {
+    printf("Registry configuration: %lu\n", state.Index);
 
-        printf("Registry configuration: Not set\n");
-    }
-    else {
-
-        printf(
-            "Configuration query failed: %ld\n",
-            result
-        );
-    }
-
-    WCHAR filters[1024] = {};
+    const WCHAR expectedFilter[] = L"AppleLowerFilter\0";
+    BYTE filters[512] = {};
+    DWORD type = 0;
     size = sizeof(filters);
-
-    result = RegGetValueW(
-        parentKey,
-        nullptr,
-        L"LowerFilters",
-        RRF_RT_REG_MULTI_SZ,
-        nullptr,
-        filters,
-        &size
-    );
-
-    bool appleFilter = false;
-
-    if (result == ERROR_SUCCESS) {
-
-        printf("Lower filters:\n");
-
-        size_t remaining = size / sizeof(WCHAR);
-        const WCHAR* current = filters;
-
-        while (remaining > 0 && *current) {
-
-            size_t length = wcsnlen_s(
-                current,
-                remaining
-            );
-
-            if (length == remaining) {
-
-                printf("Invalid filter list\n");
-                break;
-            }
-
-            printf("  %ls\n", current);
-
-            if (_wcsicmp(
-                current,
-                L"AppleLowerFilter"
-            ) == 0) {
-
-                appleFilter = true;
-            }
-
-            current += length + 1;
-            remaining -= length + 1;
-        }
-
-        printf(
-            "Apple lower filter association: %s\n",
-            appleFilter ? "Present" : "Absent"
-        );
-    }
-    else if (result == ERROR_FILE_NOT_FOUND) {
-
+    result = RegQueryValueExW(parent, L"LowerFilters", nullptr,
+        &type, filters, &size);
+    if (result == ERROR_FILE_NOT_FOUND) {
         printf("Lower filters: Not configured\n");
-
-        printf(
-            "Apple lower filter association: Absent\n"
-        );
+        printf("Apple lower filter association: Absent\n");
+        return finish(Configured); // Registry read succeeded, not a USB verdict.
     }
-    else {
-
-        printf(
-            "Lower filter query failed: %ld\n",
-            result
-        );
+    if (result != ERROR_SUCCESS) {
+        printf("Lower filter query failed: %ld\n", result);
+        return finish(RegistryError(result));
+    }
+    if (type != REG_MULTI_SZ || size != sizeof(expectedFilter) ||
+        memcmp(filters, expectedFilter, size) != 0) {
+        printf("Lower filters: Unsupported list; manual review required\n");
+        return finish(ManualReview);
     }
 
-    RegCloseKey(parentKey);
-
-    printf("-----------------------\n\n");
+    state.AppleFilter = true;
+    printf("Lower filters:\n  AppleLowerFilter\n");
+    printf("Apple lower filter association: Present\n");
+    return finish(Configured);
 }
 // Preview configuration changes; never write to the registry.
 
@@ -721,11 +671,11 @@ struct ApplyPlan {
 
 static std::vector<ApplyPlan> pendingPlans;
 
-static void PrintConfigurationPlan(
+static CheckCode PrintConfigurationPlan(
     const ConfigurationScan& scan,
     unsigned int activeConfiguration,
     const std::wstring& instanceId,
-    USHORT productId
+    const RegistryInspection& registry
 )
 {
     printf("\n========================================\n");
@@ -733,15 +683,13 @@ static void PrintConfigurationPlan(
     printf("========================================\n");
 
     if (!scan.Complete) {
-        printf("Status: Incomplete descriptor scan\n");
-        printf("Action: None\n");
-        return;
+        printf("Status: Incomplete descriptor scan\nAction: None\n");
+        return DiscoveryFailed;
     }
 
     const ConfigurationResult* active = nullptr;
     const ConfigurationResult* target = nullptr;
     unsigned int candidates = 0;
-
     for (const auto& config : scan.Configurations) {
         if (config.Value == activeConfiguration) active = &config;
         if (config.HasEthernet) {
@@ -752,86 +700,43 @@ static void PrintConfigurationPlan(
 
     printf("Current USB configuration: %u\n", activeConfiguration);
     printf("Ethernet configurations found: %u\n", candidates);
-
-    if (active && active->HasEthernet) {
-        printf("Status: Already configured\n");
-        printf("Action: None\n");
-        return;
+    if (!active || candidates == 0) {
+        printf("Status: Unsupported or ambiguous configuration\nAction: Manual review required\n");
+        return ManualReview;
     }
-    if (candidates == 0) {
-        printf("Status: No Ethernet configuration\n");
-        printf("Action: None\n");
-        return;
+    if (registry.Code != Configured) {
+        printf("Status: Registry inspection not confirmed\nAction: Manual review required\n");
+        return registry.Code;
     }
-    if (candidates != 1 || !active) {
-        printf("Status: Ambiguous configuration\n");
-        printf("Action: Manual review required\n");
-        return;
+    if (registry.Index != active->Index) {
+        printf("Status: Registry mapping not verified\nAction: Manual review required\n");
+        return RegistryFailed;
     }
-
-    WCHAR prefix[64] = {};
-    swprintf_s(prefix, L"USB\\VID_05AC&PID_%04X\\",
-        static_cast<unsigned int>(productId));
-
-    if (instanceId.empty() ||
-        _wcsnicmp(instanceId.c_str(), prefix, wcslen(prefix)) != 0) {
-        printf("Status: Device identity not verified\n");
-        printf("Action: None\n");
-        return;
+    if (active->HasEthernet) {
+        if (registry.AppleFilter) {
+            printf("Status: Ethernet active; Apple filter association requires review\nAction: None\n");
+            return ManualReview;
+        }
+        printf("Status: Already configured\nAction: None\n");
+        return Configured;
     }
-
-    std::wstring parentPath =
-        L"SYSTEM\\CurrentControlSet\\Enum\\";
-    parentPath += instanceId;
-
-    WCHAR service[256] = {};
-    DWORD size = sizeof(service);
-    LSTATUS result = RegGetValueW(
-        HKEY_LOCAL_MACHINE, parentPath.c_str(), L"Service",
-        RRF_RT_REG_SZ, nullptr, service, &size);
-
-    if (result != ERROR_SUCCESS ||
-        _wcsicmp(service, L"usbccgp") != 0) {
-        printf("Status: Unsupported parent service\n");
-        printf("Action: Manual review required\n");
-        return;
-    }
-
-    std::wstring parametersPath =
-        parentPath + L"\\Device Parameters";
-
-    DWORD currentRegistryIndex = 0;
-    size = sizeof(currentRegistryIndex);
-    result = RegGetValueW(
-        HKEY_LOCAL_MACHINE, parametersPath.c_str(),
-        L"OriginalConfigurationValue", RRF_RT_REG_DWORD,
-        nullptr, &currentRegistryIndex, &size);
-
-    if (result != ERROR_SUCCESS ||
-        size != sizeof(currentRegistryIndex) ||
-        currentRegistryIndex != active->Index) {
-        printf("Status: Registry mapping not verified\n");
-        printf("Action: Manual review required\n");
-        return;
+    if (candidates != 1 || !target ||
+        active->Value != active->Index + 1 ||
+        target->Value != target->Index + 1 ||
+        target->Index == active->Index) {
+        printf("Status: Ambiguous or unverified configuration mapping\nAction: Manual review required\n");
+        return ManualReview;
     }
 
     printf("Ethernet USB configuration: %u\n", target->Value);
-    printf("Current registry index: %lu\n", currentRegistryIndex);
+    printf("Current registry index: %lu\n", registry.Index);
     printf("Proposed registry index: %u\n", target->Index);
     printf("Status: Configuration change required\n");
     printf("Action: Preview only; filter review required\n");
     printf("No modifications performed\n");
-
-    // Only automate the value/index relationship verified on our test devices.
-    if (active->Value == active->Index + 1 &&
-        target->Value == target->Index + 1 &&
-        target->Index != active->Index) {
-        pendingPlans.push_back({ instanceId, currentRegistryIndex,
-            static_cast<DWORD>(target->Index) });
-    }
-    else {
-        printf("Apply unavailable: unverified configuration mapping.\n");
-    }
+    pendingPlans.push_back({instanceId, registry.Index,
+        static_cast<DWORD>(target->Index)});
+    return ConfigurationRequired;
 }
 
 static unsigned int ScanHub(HANDLE hub)
@@ -852,11 +757,15 @@ static unsigned int ScanHub(HANDLE hub)
         &returned,
         nullptr
     )) {
-        printf(
-            "Hub information request failed: %lu\n",
-            GetLastError()
-        );
+        DWORD error = GetLastError();
+        RecordDiscoveryError(error);
+        printf("Hub information request failed: %lu\n", error);
+        return 0;
+    }
 
+    if (returned < sizeof(information)) {
+        RecordDiscoveryError(ERROR_INVALID_DATA);
+        printf("Incomplete hub information\n");
         return 0;
     }
 
@@ -889,15 +798,25 @@ static unsigned int ScanHub(HANDLE hub)
             &returned,
             nullptr
         )) {
+            DWORD error = GetLastError();
+            RecordDiscoveryError(error);
+            printf("Hub port query failed (port %lu): %lu\n", port, error);
             continue;
         }
 
-        if (returned <
-            sizeof(USB_NODE_CONNECTION_INFORMATION_EX)) {
+        if (returned < offsetof(USB_NODE_CONNECTION_INFORMATION_EX, PipeList) ||
+            returned > buffer.size()) {
+            RecordDiscoveryError(ERROR_INVALID_DATA);
+            printf("Incomplete hub port response (port %lu)\n", port);
             continue;
         }
 
         if (connection->ConnectionStatus != DeviceConnected) {
+            if (connection->ConnectionStatus != NoDeviceConnected) {
+                RecordDiscoveryError(ERROR_INVALID_DATA);
+                printf("Hub port %lu not in a settled state: %u\n",
+                    port, static_cast<unsigned int>(connection->ConnectionStatus));
+            }
             continue;
         }
 
@@ -947,17 +866,12 @@ static unsigned int ScanHub(HANDLE hub)
         std::wstring instanceId =
             FindDeviceInstanceId(driverKey);
 
-        InspectRegistryStatus(
-            instanceId,
-            device.idProduct
-        );
+        const RegistryInspection registry = InspectRegistryStatus(
+            instanceId, device.idProduct);
 
-        PrintConfigurationPlan(
-            scan,
-            connection->CurrentConfigurationValue,
-            instanceId,
-            device.idProduct
-        );
+        deviceResults.push_back(PrintConfigurationPlan(
+            scan, connection->CurrentConfigurationValue,
+            instanceId, registry));
 
         if (!driverKey.empty()) {
 
@@ -1176,7 +1090,7 @@ static int ApplyConfiguration(const ApplyPlan& plan, const wchar_t* backup)
     if (!fgets(answer, sizeof(answer), stdin) ||
         (strcmp(answer, "APPLY\n") != 0 && strcmp(answer, "APPLY\r\n") != 0)) {
         printf("Cancelled. No changes made.\n");
-        return 2;
+        return Cancelled;
     }
 
     ApplyState offline;
@@ -1242,21 +1156,87 @@ static int ApplyConfiguration(const ApplyPlan& plan, const wchar_t* backup)
     return 0;
 }
 
+// Aggregate all visible devices. A missing hub/port is not equivalent to
+// absence of Apple devices. Never offer an apply after a partial scan.
+static CheckCode SummarizeCheck(unsigned int found, unsigned int hubs)
+{
+    if (discoveryAccessDenied) return PermissionDenied;
+    for (CheckCode code : deviceResults)
+        if (code == PermissionDenied) return PermissionDenied;
+    if (discoveryIncomplete || hubs == 0 || deviceResults.size() != found)
+        return DiscoveryFailed;
+    for (CheckCode code : deviceResults)
+        if (code == DiscoveryFailed) return DiscoveryFailed;
+    for (CheckCode code : deviceResults)
+        if (code == RegistryFailed) return RegistryFailed;
+    for (CheckCode code : deviceResults)
+        if (code == ManualReview) return ManualReview;
+    if (found == 0) return NoAppleDevice;
+    if (pendingPlans.empty()) {
+        for (CheckCode code : deviceResults)
+            if (code != Configured) return ManualReview;
+        return Configured;
+    }
+    if (found != 1 || pendingPlans.size() != 1 ||
+        deviceResults.front() != ConfigurationRequired)
+        return ManualReview;
+
+    const ApplyPlan& plan = pendingPlans.front();
+    if (!SafeParentId(plan.InstanceId)) return ManualReview;
+    const std::wstring path = L"SYSTEM\\CurrentControlSet\\Enum\\" + plan.InstanceId;
+    ApplyState state;
+    if (!ReadPathState(path, state) || state.Index != plan.OldIndex)
+        return RegistryFailed;
+    return ConfigurationRequired;
+}
+
+static const char* CheckMessage(CheckCode code)
+{
+    switch (code) {
+    case Configured: return "All detected Apple devices verified; already configured";
+    case ConfigurationRequired: return "Eligible configuration change";
+    case NoAppleDevice: return "No Apple device found";
+    case DiscoveryFailed: return "USB discovery incomplete or descriptor read failed";
+    case RegistryFailed: return "Registry or device identity inspection not confirmed";
+    case PermissionDenied: return "Access denied during discovery or registry inspection";
+    default: return "Unsupported or ambiguous configuration; manual review required";
+    }
+}
+
 // Enumerate all USB hub device interfaces.
 
 int wmain(int argc, wchar_t* argv[])
 {
-    bool apply = argc == 3 && wcscmp(argv[1], L"--apply") == 0 &&
+    const bool check =
+        argc == 2 &&
+        (wcscmp(argv[1], L"--check") == 0 ||
+            wcscmp(argv[1], L"--check-v2") == 0);
+
+    const bool applyV2 = argc == 3 && wcscmp(argv[1], L"--apply-v2") == 0;
+    const bool apply =
+        argc == 3 &&
+        (wcscmp(argv[1], L"--apply") == 0 || applyV2) &&
         argv[2][0] != L'\0';
-    bool scan = argc == 1 || (argc == 2 &&
-        (wcscmp(argv[1], L"--scan") == 0 || wcscmp(argv[1], L"--plan") == 0));
-    if (!apply && !scan) {
-        printf("Usage: AppleUsbConfigurator [--scan | --plan | --apply backup.reg]\n");
-        return argc == 2 && wcscmp(argv[1], L"--help") == 0 ? 0 : 2;
+
+    const bool scan =
+        argc == 1 ||
+        (argc == 2 &&
+            (wcscmp(argv[1], L"--scan") == 0 ||
+                wcscmp(argv[1], L"--plan") == 0));
+
+    if (!apply && !scan && !check) {
+
+        printf(
+            "Usage: AppleUsbConfigurator "
+            "[--scan | --plan | --check | --check-v2 | --apply backup.reg | --apply-v2 backup.reg]\n"
+        );
+
+        return argc == 2 &&
+            wcscmp(argv[1], L"--help") == 0 ? 0 : 2;
     }
-    printf("AppleUsbConfigurator v0.2\n");
+    printf("AppleUsbConfigurator v0.4\n");
     printf("USB configuration discovery\n");
-    printf("Read-only diagnostic mode\n\n");
+    printf("%s\n\n", apply ? "Interactive authorization mode" : "Read-only diagnostic mode");
 
     HDEVINFO devices = SetupDiGetClassDevsW(
         &UsbHubGuid,
@@ -1267,12 +1247,11 @@ int wmain(int argc, wchar_t* argv[])
 
     if (devices == INVALID_HANDLE_VALUE) {
 
-        printf(
-            "USB enumeration failed: %lu\n",
-            GetLastError()
-        );
-
-        return 1;
+        DWORD error = GetLastError();
+        RecordDiscoveryError(error);
+        printf("USB enumeration failed: %lu\n", error);
+        if (check) return discoveryAccessDenied ? PermissionDenied : DiscoveryFailed;
+        return applyV2 ? ApplyFailed : 1;
     }
 
     unsigned int found = 0;
@@ -1290,8 +1269,10 @@ int wmain(int argc, wchar_t* argv[])
             i,
             &iface
         )) {
-            if (GetLastError() != ERROR_NO_MORE_ITEMS) {
-                printf("Hub enumeration interrupted\n");
+            DWORD error = GetLastError();
+            if (error != ERROR_NO_MORE_ITEMS) {
+                RecordDiscoveryError(error);
+                printf("Hub enumeration interrupted: %lu\n", error);
             }
 
             break;
@@ -1299,17 +1280,13 @@ int wmain(int argc, wchar_t* argv[])
 
         DWORD required = 0;
 
-        SetupDiGetDeviceInterfaceDetailW(
-            devices,
-            &iface,
-            nullptr,
-            0,
-            &required,
-            nullptr
-        );
-
-        if (required <
-            sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)) {
+        BOOL detailSizeOk = SetupDiGetDeviceInterfaceDetailW(
+            devices, &iface, nullptr, 0, &required, nullptr);
+        DWORD detailError = detailSizeOk ? ERROR_SUCCESS : GetLastError();
+        if ((!detailSizeOk && detailError != ERROR_INSUFFICIENT_BUFFER) ||
+            required < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)) {
+            RecordDiscoveryError(detailError);
+            printf("Hub path size query failed: %lu\n", detailError);
             continue;
         }
 
@@ -1331,6 +1308,9 @@ int wmain(int argc, wchar_t* argv[])
             nullptr,
             nullptr
         )) {
+            DWORD error = GetLastError();
+            RecordDiscoveryError(error);
+            printf("Hub path query failed: %lu\n", error);
             continue;
         }
 
@@ -1346,11 +1326,9 @@ int wmain(int argc, wchar_t* argv[])
 
         if (hub == INVALID_HANDLE_VALUE) {
 
-            printf(
-                "Unable to open hub %lu: %lu\n",
-                i,
-                GetLastError()
-            );
+            DWORD error = GetLastError();
+            RecordDiscoveryError(error);
+            printf("Unable to open hub %lu: %lu\n", i, error);
 
             continue;
         }
@@ -1369,13 +1347,24 @@ int wmain(int argc, wchar_t* argv[])
     printf("USB hubs opened: %u\n", hubs);
     printf("Apple devices found: %u\n", found);
     printf("No system changes made\n");
+    const CheckCode result = SummarizeCheck(found, hubs);
+    printf("Check result: %s\n", CheckMessage(result));
+    printf("Check code: %d\n", static_cast<int>(result));
 
+    if (check) return result;
     if (apply) {
-        if (found != 1 || pendingPlans.size() != 1) {
-            printf("Apply refused: connect exactly one Apple device with an eligible configuration change.\n");
-            return 2;
+        if (result != ConfigurationRequired) {
+            printf("Apply refused: a complete, eligible single-device plan is required.\n");
+            return applyV2 ? ApplyFailed : 2;
         }
-        return ApplyConfiguration(pendingPlans.front(), argv[2]);
+        const int outcome = ApplyConfiguration(pendingPlans.front(), argv[2]);
+        if (applyV2) {
+            if (outcome == 0) return Applied;
+            if (outcome == Cancelled) return Cancelled;
+            return ApplyFailed;
+        }
+        return outcome == Cancelled ? 2 : outcome;
     }
+    // Preserve scan/plan's original exit convention for existing scripts.
     return found > 0 ? 0 : 1;
 }
