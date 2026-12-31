@@ -14,17 +14,16 @@ Apple USB tethering can be problematic on Windows on ARM, including systems wher
 
 ## Overall Project Progress
 
-| Component | Progress | Completion |
-|---|---|---:|
-| USB transport | 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 | 100% |
-| Windows network adapter | 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 | 100% |
-| iPhone and iPad compatibility | 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 | 100% |
-| Dynamic configuration | ████████▌░ | 85% |
-| Plug-and-play automation | ███░░░░░░░ | 30% |
-| Reliability and compatibility testing | ██████░░░░ | 60% |
-| Installer and distribution | ▌░░░░░░░░░ | 5% |
+| Component | Progress |
+|---|---|
+| USB transport | ![100%](https://geps.dev/progress/100?barColor=22A559) |
+| Windows network adapter | ![100%](https://geps.dev/progress/100?barColor=22A559) |
+| iPhone and iPad compatibility | ![100%](https://geps.dev/progress/100?barColor=22A559) |
+| Dynamic configuration | ![85%](https://geps.dev/progress/85?barColor=4285F4) |
+| Plug-and-play automation | ![30%](https://geps.dev/progress/30?barColor=4285F4) |
+| Reliability and compatibility testing | ![60%](https://geps.dev/progress/60?barColor=4285F4) |
+| Installer and distribution | ![5%](https://geps.dev/progress/5?barColor=4285F4) |
 
-> Estimated development progress, not formal certification or test coverage.
 
 ## Current functionality
 
