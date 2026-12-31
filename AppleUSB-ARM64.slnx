@@ -9,4 +9,5 @@
     <Deploy Solution="*|x64" />
     <Deploy Solution="Release|ARM64" />
   </Project>
+  <Project Path="AppleUsbService/AppleUsbService.vcxproj" Id="f7be4458-8d87-4c11-91f1-3e3f1cb9f5b6" />
 </Solution>
