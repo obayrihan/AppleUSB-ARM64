@@ -6,9 +6,7 @@ AppleUSB-ARM64 is an independent, experimental Windows network driver that enabl
 
 **Status: Alpha — working proof of concept, under active development.**
 
-> This driver is not affiliated with or endorsed by Apple or Microsoft. It is not production-ready or WHQL-certified. Use a dedicated test system and keep a separate network connection available.
-
-## Motivation
+> This driver is not affiliated with or endorsed by Apple or Microsoft.
 
 Apple USB tethering can be problematic on Windows on ARM, including systems where existing Apple USB network drivers fail to start or establish a usable network connection. This project explores a native ARM64 implementation that integrates directly with the Windows networking stack instead of relying on x64 driver emulation.
 
