@@ -9,6 +9,7 @@
 #include <string>
 #include <cwchar>
 #include <cstddef>
+#include <cstring>
 
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -712,6 +713,14 @@ static void InspectRegistryStatus(
 }
 // Preview configuration changes; never write to the registry.
 
+struct ApplyPlan {
+    std::wstring InstanceId;
+    DWORD OldIndex;
+    DWORD NewIndex;
+};
+
+static std::vector<ApplyPlan> pendingPlans;
+
 static void PrintConfigurationPlan(
     const ConfigurationScan& scan,
     unsigned int activeConfiguration,
@@ -812,6 +821,17 @@ static void PrintConfigurationPlan(
     printf("Status: Configuration change required\n");
     printf("Action: Preview only; filter review required\n");
     printf("No modifications performed\n");
+
+    // Only automate the value/index relationship verified on our test devices.
+    if (active->Value == active->Index + 1 &&
+        target->Value == target->Index + 1 &&
+        target->Index != active->Index) {
+        pendingPlans.push_back({ instanceId, currentRegistryIndex,
+            static_cast<DWORD>(target->Index) });
+    }
+    else {
+        printf("Apply unavailable: unverified configuration mapping.\n");
+    }
 }
 
 static unsigned int ScanHub(HANDLE hub)
@@ -966,11 +986,275 @@ static unsigned int ScanHub(HANDLE hub)
 }
 
 
+struct ApplyState {
+    DWORD Index = 0;
+    bool AppleFilter = false;
+};
+
+static const WCHAR AppleFilterValue[] = L"AppleLowerFilter\0";
+
+static bool SafeParentId(const std::wstring& id)
+{
+    const std::wstring prefix = L"USB\\VID_05AC&PID_";
+    if (id.size() <= prefix.size() + 5 ||
+        _wcsnicmp(id.c_str(), prefix.c_str(), prefix.size()) != 0)
+        return false;
+    size_t i = prefix.size();
+    for (; i < prefix.size() + 4; ++i) {
+        WCHAR c = id[i];
+        if (!((c >= L'0' && c <= L'9') ||
+            (c >= L'A' && c <= L'F') ||
+            (c >= L'a' && c <= L'f'))) return false;
+    }
+    if (id[i++] != L'\\') return false;
+    for (; i < id.size(); ++i) {
+        WCHAR c = id[i];
+        if (!((c >= L'0' && c <= L'9') ||
+            (c >= L'A' && c <= L'Z') ||
+            (c >= L'a' && c <= L'z') ||
+            c == L'&' || c == L'_' || c == L'-')) return false;
+    }
+    return true;
+}
+
+static bool ReadApplyState(HKEY parent, HKEY params, ApplyState& state)
+{
+    WCHAR service[256] = {};
+    DWORD size = sizeof(service);
+    if (RegGetValueW(parent, nullptr, L"Service", RRF_RT_REG_SZ,
+        nullptr, service, &size) != ERROR_SUCCESS ||
+        _wcsicmp(service, L"usbccgp") != 0) return false;
+
+    size = sizeof(state.Index);
+    if (RegGetValueW(params, nullptr, L"OriginalConfigurationValue",
+        RRF_RT_REG_DWORD, nullptr, &state.Index, &size) != ERROR_SUCCESS ||
+        size != sizeof(state.Index) || state.Index > 255) return false;
+
+    BYTE filters[512] = {};
+    DWORD type = 0;
+    size = sizeof(filters);
+    LSTATUS result = RegQueryValueExW(parent, L"LowerFilters", nullptr,
+        &type, filters, &size);
+    if (result == ERROR_FILE_NOT_FOUND) {
+        state.AppleFilter = false;
+        return true;
+    }
+    if (result != ERROR_SUCCESS || type != REG_MULTI_SZ ||
+        size != sizeof(AppleFilterValue) ||
+        memcmp(filters, AppleFilterValue, size) != 0) return false;
+    state.AppleFilter = true;
+    return true;
+}
+
+static bool SameState(const ApplyState& a, const ApplyState& b)
+{
+    return a.Index == b.Index && a.AppleFilter == b.AppleFilter;
+}
+
+static bool ReadPathState(const std::wstring& path, ApplyState& state)
+{
+    HKEY parent = nullptr, params = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0,
+        KEY_QUERY_VALUE, &parent) != ERROR_SUCCESS) return false;
+    bool ok = RegOpenKeyExW(parent, L"Device Parameters", 0,
+        KEY_QUERY_VALUE, &params) == ERROR_SUCCESS;
+    if (ok) {
+        ok = ReadApplyState(parent, params, state);
+        RegCloseKey(params);
+    }
+    RegCloseKey(parent);
+    return ok;
+}
+
+// Fail closed if presence cannot be established.
+static bool DeviceIsAbsent(const std::wstring& id)
+{
+    HDEVINFO devices = SetupDiGetClassDevsW(nullptr, L"USB", nullptr,
+        DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    if (devices == INVALID_HANDLE_VALUE) return false;
+    bool absent = false;
+    for (DWORD i = 0;; ++i) {
+        SP_DEVINFO_DATA info = {};
+        info.cbSize = sizeof(info);
+        if (!SetupDiEnumDeviceInfo(devices, i, &info)) {
+            absent = GetLastError() == ERROR_NO_MORE_ITEMS;
+            break;
+        }
+        WCHAR actual[1024] = {};
+        if (!SetupDiGetDeviceInstanceIdW(devices, &info, actual,
+            static_cast<DWORD>(_countof(actual)), nullptr)) break;
+        if (_wcsicmp(actual, id.c_str()) == 0) break;
+    }
+    SetupDiDestroyDeviceInfoList(devices);
+    return absent;
+}
+
+// Backup the two relevant values only, including absence of LowerFilters.
+// CREATE_NEW prevents silently replacing an existing backup.
+static bool WriteBackup(const wchar_t* file, const std::wstring& path,
+    const ApplyState& state)
+{
+    std::wstring data = L"\xFEFF"
+        L"Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\";
+    data += path + L"]\r\n";
+    if (state.AppleFilter) {
+        data += L"\"LowerFilters\"=hex(7):";
+        const BYTE* bytes = reinterpret_cast<const BYTE*>(AppleFilterValue);
+        for (size_t i = 0; i < sizeof(AppleFilterValue); ++i) {
+            WCHAR hex[3] = {};
+            swprintf_s(hex, L"%02x", static_cast<unsigned int>(bytes[i]));
+            if (i) data += L",";
+            data += hex;
+        }
+        data += L"\r\n";
+    }
+    else {
+        data += L"\"LowerFilters\"=-\r\n";
+    }
+    data += L"\r\n[HKEY_LOCAL_MACHINE\\" + path +
+        L"\\Device Parameters]\r\n\"OriginalConfigurationValue\"=dword:";
+    WCHAR hex[9] = {};
+    swprintf_s(hex, L"%08lx", state.Index);
+    data += hex;
+    data += L"\r\n\r\n";
+
+    HANDLE output = CreateFileW(file, GENERIC_WRITE, 0, nullptr,
+        CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (output == INVALID_HANDLE_VALUE) return false;
+    DWORD length = static_cast<DWORD>(data.size() * sizeof(WCHAR));
+    DWORD written = 0;
+    bool ok = WriteFile(output, data.data(), length, &written, nullptr) &&
+        written == length && FlushFileBuffers(output);
+    if (!CloseHandle(output)) ok = false;
+    return ok;
+}
+
+static bool RestoreState(HKEY parent, HKEY params, const ApplyState& before)
+{
+    LSTATUS index = RegSetValueExW(params, L"OriginalConfigurationValue",
+        0, REG_DWORD, reinterpret_cast<const BYTE*>(&before.Index),
+        sizeof(before.Index));
+    LSTATUS filter;
+    if (before.AppleFilter) {
+        filter = RegSetValueExW(parent, L"LowerFilters", 0, REG_MULTI_SZ,
+            reinterpret_cast<const BYTE*>(AppleFilterValue),
+            sizeof(AppleFilterValue));
+    }
+    else {
+        filter = RegDeleteValueW(parent, L"LowerFilters");
+        if (filter == ERROR_FILE_NOT_FOUND) filter = ERROR_SUCCESS;
+    }
+    ApplyState actual;
+    return index == ERROR_SUCCESS && filter == ERROR_SUCCESS &&
+        ReadApplyState(parent, params, actual) && SameState(before, actual);
+}
+
+static int ApplyConfiguration(const ApplyPlan& plan, const wchar_t* backup)
+{
+    if (!SafeParentId(plan.InstanceId) ||
+        plan.OldIndex == plan.NewIndex || plan.NewIndex > 255) {
+        printf("Apply refused: invalid plan.\n");
+        return 2;
+    }
+    const std::wstring path = L"SYSTEM\\CurrentControlSet\\Enum\\" +
+        plan.InstanceId;
+    ApplyState before;
+    if (!ReadPathState(path, before) || before.Index != plan.OldIndex) {
+        printf("Apply refused: registry changed or unsupported filter state.\n");
+        return 2;
+    }
+    printf("\nTarget: %ls\n", plan.InstanceId.c_str());
+    printf("Registry index: %lu -> %lu\n", before.Index, plan.NewIndex);
+    printf("AppleLowerFilter: %s\n", before.AppleFilter ?
+        "remove ONLY this device association" : "already absent; leave unchanged");
+    printf("Backup: %ls\n", backup);
+    printf("This may affect Apple device synchronization.\n");
+    printf("Disconnect the target USB device. Keep it disconnected until finished.\n");
+    printf("Type APPLY and press Enter to authorize these changes: ");
+    fflush(stdout);
+    char answer[32] = {};
+    if (!fgets(answer, sizeof(answer), stdin) ||
+        (strcmp(answer, "APPLY\n") != 0 && strcmp(answer, "APPLY\r\n") != 0)) {
+        printf("Cancelled. No changes made.\n");
+        return 2;
+    }
+
+    ApplyState offline;
+    if (!DeviceIsAbsent(plan.InstanceId) || !ReadPathState(path, offline) ||
+        !SameState(before, offline)) {
+        printf("Apply refused: device still present or state changed.\n");
+        return 2;
+    }
+    if (!WriteBackup(backup, path, before)) {
+        printf("Backup failed. No registry changes. Use a new backup filename.\n");
+        return 2;
+    }
+
+    HKEY parent = nullptr, params = nullptr;
+    const REGSAM access = KEY_QUERY_VALUE | KEY_SET_VALUE;
+    LSTATUS result = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0,
+        access, &parent);
+    if (result == ERROR_SUCCESS)
+        result = RegOpenKeyExW(parent, L"Device Parameters", 0, access, &params);
+    if (result != ERROR_SUCCESS) {
+        if (parent) RegCloseKey(parent);
+        printf("Cannot open registry keys for writing: %ld. No changes made.\n", result);
+        return 2;
+    }
+
+    ApplyState check;
+    if (!DeviceIsAbsent(plan.InstanceId) ||
+        !ReadApplyState(parent, params, check) || !SameState(check, before)) {
+        RegCloseKey(params);
+        RegCloseKey(parent);
+        printf("Apply refused: device presence or registry state changed.\n");
+        return 2;
+    }
+
+    result = RegSetValueExW(params, L"OriginalConfigurationValue", 0,
+        REG_DWORD, reinterpret_cast<const BYTE*>(&plan.NewIndex),
+        sizeof(plan.NewIndex));
+    bool changed = result == ERROR_SUCCESS;
+    if (changed && before.AppleFilter)
+        result = RegDeleteValueW(parent, L"LowerFilters");
+    ApplyState actual;
+    bool ok = result == ERROR_SUCCESS &&
+        ReadApplyState(parent, params, actual) &&
+        actual.Index == plan.NewIndex && !actual.AppleFilter;
+    if (!ok) {
+        // Only attempt rollback if the first write succeeded.
+        if (changed) {
+            bool restored = RestoreState(parent, params, before);
+            printf("Apply failed. Automatic rollback: %s\n",
+                restored ? "verified" : "FAILED; keep device disconnected and use backup");
+        }
+        else {
+            printf("Initial registry write failed: %ld. No filter change made.\n", result);
+        }
+    }
+    RegCloseKey(params);
+    RegCloseKey(parent);
+
+    if (!ok) return 3;
+    printf("Registry changes applied and verified.\n");
+    printf("Reconnect the device and run --scan to verify actual USB configuration.\n");
+    printf("Keep backup: %ls\n", backup);
+    return 0;
+}
+
 // Enumerate all USB hub device interfaces.
 
-int main()
+int wmain(int argc, wchar_t* argv[])
 {
-    printf("AppleUsbConfigurator v0.1\n");
+    bool apply = argc == 3 && wcscmp(argv[1], L"--apply") == 0 &&
+        argv[2][0] != L'\0';
+    bool scan = argc == 1 || (argc == 2 &&
+        (wcscmp(argv[1], L"--scan") == 0 || wcscmp(argv[1], L"--plan") == 0));
+    if (!apply && !scan) {
+        printf("Usage: AppleUsbConfigurator [--scan | --plan | --apply backup.reg]\n");
+        return argc == 2 && wcscmp(argv[1], L"--help") == 0 ? 0 : 2;
+    }
+    printf("AppleUsbConfigurator v0.2\n");
     printf("USB configuration discovery\n");
     printf("Read-only diagnostic mode\n\n");
 
@@ -1086,5 +1370,12 @@ int main()
     printf("Apple devices found: %u\n", found);
     printf("No system changes made\n");
 
+    if (apply) {
+        if (found != 1 || pendingPlans.size() != 1) {
+            printf("Apply refused: connect exactly one Apple device with an eligible configuration change.\n");
+            return 2;
+        }
+        return ApplyConfiguration(pendingPlans.front(), argv[2]);
+    }
     return found > 0 ? 0 : 1;
 }
