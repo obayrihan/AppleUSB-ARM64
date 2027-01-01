@@ -164,6 +164,10 @@ Remove personal information, device serial numbers, public IP addresses, and any
 
 ## License and disclaimer
 
-A repository license has not yet been added. Public availability alone does not grant permission to redistribute or modify this project; contact the repository owner regarding licensing.
+AppleUSB-ARM64 is **source-available**, licensed under the [AppleUSB-ARM64 Source-Available, Non-Commercial, Non-Redistribution License v1.0](../LICENSE). It is not an OSI-approved open-source project.
+
+Personal, non-commercial educational and research use, local compilation, private modifications and contributions to the official repository are permitted. Commercial use and redistribution of source code or binaries require prior written permission, subject to applicable law and GitHub's platform rights.
+
+The software is experimental and provided without warranty to the extent permitted by law. It is not intended for production or safety-critical use. See the [LICENSE](../LICENSE) for the complete terms and liability limitations.
 
 Apple, iPhone, iPad, Windows, and other product names belong to their respective owners. This is an independent research and development project and is provided without an assurance of stability, compatibility, or fitness for production use.
