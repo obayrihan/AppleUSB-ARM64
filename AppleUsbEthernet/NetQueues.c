@@ -179,7 +179,7 @@ AppleSendTxFrame(
         return STATUS_DEVICE_NOT_READY;
     }
 
-    if (!DeviceContext->CarrierUp) {
+    if (!AppleUsbEthernetIsCarrierUp(DeviceContext)) {
         return STATUS_DEVICE_NOT_READY;
     }
 
@@ -300,8 +300,7 @@ AppleSendTxFrame(
      pipe = context->DeviceContext->BulkOutPipe;
 
      if (pipe == NULL ||
-         !context->DeviceContext->CarrierUp) {
-
+         !AppleUsbEthernetIsCarrierUp(context->DeviceContext)){
          return STATUS_DEVICE_NOT_READY;
      }
 
