@@ -1844,7 +1844,7 @@ AppleUsbEthernetEvtDeviceReleaseHardware(
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
-    context = DeviceGetContext(Device);    
+    context = DeviceGetContext(Device);
     if (context->CarrierTimer != NULL) {
         WdfTimerStop(context->CarrierTimer, TRUE);
     }

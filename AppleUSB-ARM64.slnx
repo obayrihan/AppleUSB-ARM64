@@ -3,6 +3,9 @@
     <Platform Name="ARM64" />
     <Platform Name="x64" />
   </Configurations>
+  <Folder Name="/Solution Items/">
+    <File Path="README.md" />
+  </Folder>
   <Project Path="AppleUsbConfigurator/AppleUsbConfigurator.vcxproj" Id="35939d57-2385-4eda-8b7e-3549ac817fc3" />
   <Project Path="AppleUsbEthernet/AppleUsbEthernet.vcxproj" Id="599ff144-2a3a-4bc7-96c9-7e1bf2fc9cf4">
     <Platform Solution="Debug|x64" Project="ARM64" />
