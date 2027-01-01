@@ -668,6 +668,7 @@ struct ApplyPlan {
     std::wstring InstanceId;
     DWORD OldIndex;
     DWORD NewIndex;
+    bool AppleFilter;
 };
 
 static std::vector<ApplyPlan> pendingPlans;
@@ -736,7 +737,7 @@ static CheckCode PrintConfigurationPlan(
     printf("Action: Preview only; filter review required\n");
     printf("No modifications performed\n");
     pendingPlans.push_back({instanceId, registry.Index,
-        static_cast<DWORD>(target->Index)});
+        static_cast<DWORD>(target->Index), registry.AppleFilter});
     return ConfigurationRequired;
 }
 
@@ -1091,7 +1092,8 @@ static int ApplyConfiguration(const ApplyPlan& plan, const wchar_t* backup)
     const std::wstring path = L"SYSTEM\\CurrentControlSet\\Enum\\" +
         plan.InstanceId;
     ApplyState before;
-    if (!ReadPathState(path, before) || before.Index != plan.OldIndex) {
+    if (!ReadPathState(path, before) || before.Index != plan.OldIndex ||
+        before.AppleFilter != plan.AppleFilter) {
         printf("Apply refused: registry changed or unsupported filter state.\n");
         return 2;
     }
@@ -1169,7 +1171,7 @@ static int ApplyConfiguration(const ApplyPlan& plan, const wchar_t* backup)
 
     if (!ok) return 3;
     printf("Registry changes applied and verified.\n");
-    printf("Reconnect the device and run --scan to verify actual USB configuration.\n");
+    printf("Reconnect the device and run --check-device with the target instance ID to verify actual USB configuration.\n");
     printf("Keep backup: %ls\n", backup);
     return 0;
 }
@@ -1201,10 +1203,14 @@ static CheckCode SummarizeCheck(unsigned int found, unsigned int hubs)
         return ManualReview;
 
     const ApplyPlan& plan = pendingPlans.front();
-    if (!SafeParentId(plan.InstanceId)) return ManualReview;
+    if (!SafeParentId(plan.InstanceId) ||
+        (!targetInstanceId.empty() &&
+            _wcsicmp(plan.InstanceId.c_str(), targetInstanceId.c_str()) != 0))
+        return ManualReview;
     const std::wstring path = L"SYSTEM\\CurrentControlSet\\Enum\\" + plan.InstanceId;
     ApplyState state;
-    if (!ReadPathState(path, state) || state.Index != plan.OldIndex)
+    if (!ReadPathState(path, state) || state.Index != plan.OldIndex ||
+        state.AppleFilter != plan.AppleFilter)
         return RegistryFailed;
     return ConfigurationRequired;
 }
@@ -1226,8 +1232,11 @@ static const char* CheckMessage(CheckCode code)
 
 int wmain(int argc, wchar_t* argv[])
 {
-    const bool targeted = argc == 3 &&
+    const bool targetedCheck = argc == 3 &&
         wcscmp(argv[1], L"--check-device") == 0;
+    const bool targetedApply = argc == 4 &&
+        wcscmp(argv[1], L"--apply-device") == 0;
+    const bool targeted = targetedCheck || targetedApply;
     if (targeted) {
         targetInstanceId = argv[2];
         if (!SafeParentId(targetInstanceId)) {
@@ -1235,16 +1244,17 @@ int wmain(int argc, wchar_t* argv[])
             return 2;
         }
     }
-    const bool check = targeted ||
+    const bool check = targetedCheck ||
         (argc == 2 &&
         (wcscmp(argv[1], L"--check") == 0 ||
             wcscmp(argv[1], L"--check-v2") == 0));
 
     const bool applyV2 = argc == 3 && wcscmp(argv[1], L"--apply-v2") == 0;
+    const wchar_t* backup = targetedApply ? argv[3] : (argc == 3 ? argv[2] : nullptr);
     const bool apply =
-        argc == 3 &&
-        (wcscmp(argv[1], L"--apply") == 0 || applyV2) &&
-        argv[2][0] != L'\0';
+        (targetedApply || (argc == 3 &&
+            (wcscmp(argv[1], L"--apply") == 0 || applyV2))) &&
+        backup && backup[0] != L'\0';
 
     const bool scan =
         argc == 1 ||
@@ -1256,13 +1266,13 @@ int wmain(int argc, wchar_t* argv[])
 
         printf(
             "Usage: AppleUsbConfigurator "
-            "[--scan | --plan | --check | --check-v2 | --check-device instance-id | --apply backup.reg | --apply-v2 backup.reg]\n"
+            "[--scan | --plan | --check | --check-v2 | --check-device instance-id | --apply backup.reg | --apply-v2 backup.reg | --apply-device instance-id backup.reg]\n"
         );
 
         return argc == 2 &&
             wcscmp(argv[1], L"--help") == 0 ? 0 : 2;
     }
-    printf("AppleUsbConfigurator v0.5\n");
+    printf("AppleUsbConfigurator v0.6\n");
     printf("USB configuration discovery\n");
     printf("%s\n\n", apply ? "Interactive authorization mode" : "Read-only diagnostic mode");
 
@@ -1278,7 +1288,7 @@ int wmain(int argc, wchar_t* argv[])
         DWORD error = GetLastError();
         RecordDiscoveryError(error);
         printf("USB enumeration failed: %lu\n", error);
-        if (check) return discoveryAccessDenied ? PermissionDenied : DiscoveryFailed;
+        if (check || targetedApply) return discoveryAccessDenied ? PermissionDenied : DiscoveryFailed;
         return applyV2 ? ApplyFailed : 1;
     }
 
@@ -1386,12 +1396,18 @@ int wmain(int argc, wchar_t* argv[])
 
     if (check) return result;
     if (apply) {
+        // Targeted apply is idempotent and preserves the diagnostic refusal codes.
+        // Never fall back to another device or implicitly select a different plan.
+        if (targetedApply && result != ConfigurationRequired) {
+            printf("Targeted apply: no changes made.\n");
+            return result;
+        }
         if (result != ConfigurationRequired) {
             printf("Apply refused: a complete, eligible single-device plan is required.\n");
             return applyV2 ? ApplyFailed : 2;
         }
-        const int outcome = ApplyConfiguration(pendingPlans.front(), argv[2]);
-        if (applyV2) {
+        const int outcome = ApplyConfiguration(pendingPlans.front(), backup);
+        if (applyV2 || targetedApply) {
             if (outcome == 0) return Applied;
             if (outcome == Cancelled) return Cancelled;
             return ApplyFailed;
