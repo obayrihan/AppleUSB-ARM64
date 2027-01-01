@@ -19,9 +19,6 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <None Include="ReadMe.md" />
-  </ItemGroup>
-  <ItemGroup>
     <Inf Include="AppleUsbEthernet.inf">
       <Filter>Driver Files</Filter>
     </Inf>
