@@ -1,0 +1,101 @@
+AppleUSB-ARM64 Source-Available, Non-Commercial, Non-Redistribution License
+Version 1.0 — 1 January 2027
+
+Copyright (c) 2026–2027 Obay Rihan and the respective copyright holders.
+All rights reserved except as expressly granted below.
+
+1. Scope
+
+This license governs the original AppleUSB-ARM64 source code, documentation
+and related materials made available under this license, including builds
+and modifications of those materials (the "Software"). It does not replace
+any separate license or notice applicable to third-party materials. Rights
+are granted only to the extent the respective copyright holders can grant
+them. No trademark rights are granted.
+
+2. Permitted use
+
+Subject to this license, you are granted a worldwide, royalty-free,
+non-exclusive, non-transferable permission to:
+
+(a) access, download, inspect, study and retain copies of the Software;
+(b) build, install, run, test and privately modify the Software for your
+    own personal, non-commercial educational or research purposes; and
+(c) submit proposed changes, patches and feedback to the official project
+    repository, including through GitHub pull requests.
+
+For purposes of this license, non-commercial use does not include use in
+the operation of a business, paid professional work, a commercial product
+or service, or activities primarily intended for commercial advantage or
+monetary compensation. Such use requires separate prior written permission
+from the relevant copyright holder(s).
+
+3. Redistribution and commercial use
+
+Except where expressly permitted in this license, by applicable law, or
+by the applicable hosting platform terms, you may not:
+
+(a) redistribute, rehost, publish, sell, sublicense, rent or otherwise
+    supply the Software or copies of it to third parties, in source or
+    binary form, whether modified or unmodified and whether free or paid;
+(b) use the Software commercially or include it in a commercial product
+    or service without prior written permission; or
+(c) remove or obscure applicable copyright, attribution or license notices.
+
+You may share links to the official project, rather than distributing
+copies. Public-repository viewing and forking rights granted under
+GitHub's applicable terms are not restricted by this license. This
+exception does not grant additional rights to redistribute the Software
+outside those terms. Nothing here limits rights that cannot lawfully be
+restricted, including applicable statutory copyright exceptions.
+
+4. Contributions
+
+You may submit original contributions to the official repository. By
+intentionally submitting a contribution for inclusion, you grant the
+project and its recipients permission to use, reproduce, modify and
+distribute that contribution as part of the project under this license.
+You must have the rights necessary to make that grant. Ownership of
+your contribution remains with you unless separately agreed in writing.
+
+5. Experimental status and use restrictions
+
+The Software is experimental alpha software and is not intended for
+production deployment. It interacts with USB devices, drivers, system
+configuration and networking; interruptions, incompatibilities, and
+data loss are possible. Use on a dedicated test system, maintain
+appropriate backups, and assess suitability before installation.
+
+You may not use the Software in safety-critical systems in which a
+failure could reasonably cause death, personal injury or serious
+physical or environmental harm.
+
+6. Warranty and liability
+
+To the extent permitted by applicable law, the Software is supplied
+as is, without any express or implied warranty, including warranties
+of fitness for a particular purpose, satisfactory quality, availability,
+compatibility, accuracy or non-infringement. No obligation to provide
+maintenance, updates, fixes or technical support is assumed.
+
+To the extent legally permitted, the copyright holders and contributors
+are not liable for losses arising from use of or inability to use the
+Software, including loss of data, interruption of operations, lost
+profits or indirect or consequential damages.
+
+Nothing in this license excludes or limits liability for intentional
+misconduct, gross negligence, death or personal injury, fraud, mandatory
+product liability, or any other liability that cannot lawfully be
+excluded or limited. Mandatory statutory rights remain unaffected.
+
+7. Termination and separate permissions
+
+Permissions under this license cease if you materially breach its terms.
+Any rights required by applicable law or separately granted in writing
+remain unaffected. Contact the repository owner for additional
+permissions, including commercial use or redistribution.
+
+Official repository: https://github.com/obayrihan/AppleUSB-ARM64
+
+This is a custom source-available license, not an OSI-approved open-source
+license.
