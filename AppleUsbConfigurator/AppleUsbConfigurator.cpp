@@ -47,6 +47,7 @@ enum CheckCode : int {
 static bool discoveryIncomplete = false;
 static bool discoveryAccessDenied = false;
 static std::vector<CheckCode> deviceResults;
+static std::wstring targetInstanceId;
 
 static void RecordDiscoveryError(DWORD error)
 {
@@ -827,6 +828,24 @@ static unsigned int ScanHub(HANDLE hub)
             continue;
         }
 
+        std::wstring driverKey, instanceId;
+        if (!targetInstanceId.empty()) {
+            driverKey = GetUsbDriverKey(hub, port);
+            instanceId = FindDeviceInstanceId(driverKey);
+            WCHAR expectedPrefix[64] = {};
+            swprintf_s(expectedPrefix, L"USB\\VID_05AC&PID_%04X\\",
+                static_cast<unsigned int>(device.idProduct));
+            if (!SafeParentId(instanceId) ||
+                _wcsnicmp(instanceId.c_str(), expectedPrefix,
+                    wcslen(expectedPrefix)) != 0) {
+                RecordDiscoveryError(ERROR_INVALID_DATA);
+                printf("Target check: unable to verify Apple device identity\n");
+                continue;
+            }
+            if (_wcsicmp(instanceId.c_str(), targetInstanceId.c_str()) != 0)
+                continue;
+        }
+
         ++found;
 
         printf(
@@ -860,11 +879,10 @@ static unsigned int ScanHub(HANDLE hub)
             port,
             device.bNumConfigurations
         );
-        std::wstring driverKey =
-            GetUsbDriverKey(hub, port);
-
-        std::wstring instanceId =
-            FindDeviceInstanceId(driverKey);
+        if (targetInstanceId.empty()) {
+            driverKey = GetUsbDriverKey(hub, port);
+            instanceId = FindDeviceInstanceId(driverKey);
+        }
 
         const RegistryInspection registry = InspectRegistryStatus(
             instanceId, device.idProduct);
@@ -1172,6 +1190,7 @@ static CheckCode SummarizeCheck(unsigned int found, unsigned int hubs)
     for (CheckCode code : deviceResults)
         if (code == ManualReview) return ManualReview;
     if (found == 0) return NoAppleDevice;
+    if (!targetInstanceId.empty() && found != 1) return ManualReview;
     if (pendingPlans.empty()) {
         for (CheckCode code : deviceResults)
             if (code != Configured) return ManualReview;
@@ -1207,10 +1226,19 @@ static const char* CheckMessage(CheckCode code)
 
 int wmain(int argc, wchar_t* argv[])
 {
-    const bool check =
-        argc == 2 &&
+    const bool targeted = argc == 3 &&
+        wcscmp(argv[1], L"--check-device") == 0;
+    if (targeted) {
+        targetInstanceId = argv[2];
+        if (!SafeParentId(targetInstanceId)) {
+            printf("Invalid Apple USB parent instance ID.\n");
+            return 2;
+        }
+    }
+    const bool check = targeted ||
+        (argc == 2 &&
         (wcscmp(argv[1], L"--check") == 0 ||
-            wcscmp(argv[1], L"--check-v2") == 0);
+            wcscmp(argv[1], L"--check-v2") == 0));
 
     const bool applyV2 = argc == 3 && wcscmp(argv[1], L"--apply-v2") == 0;
     const bool apply =
@@ -1228,13 +1256,13 @@ int wmain(int argc, wchar_t* argv[])
 
         printf(
             "Usage: AppleUsbConfigurator "
-            "[--scan | --plan | --check | --check-v2 | --apply backup.reg | --apply-v2 backup.reg]\n"
+            "[--scan | --plan | --check | --check-v2 | --check-device instance-id | --apply backup.reg | --apply-v2 backup.reg]\n"
         );
 
         return argc == 2 &&
             wcscmp(argv[1], L"--help") == 0 ? 0 : 2;
     }
-    printf("AppleUsbConfigurator v0.4\n");
+    printf("AppleUsbConfigurator v0.5\n");
     printf("USB configuration discovery\n");
     printf("%s\n\n", apply ? "Interactive authorization mode" : "Read-only diagnostic mode");
 
@@ -1345,10 +1373,15 @@ int wmain(int argc, wchar_t* argv[])
     printf("\n========================================\n");
     printf("Discovery completed\n");
     printf("USB hubs opened: %u\n", hubs);
-    printf("Apple devices found: %u\n", found);
+    printf("%s: %u\n", targeted ? "Matching Apple devices found" : "Apple devices found", found);
     printf("No system changes made\n");
     const CheckCode result = SummarizeCheck(found, hubs);
-    printf("Check result: %s\n", CheckMessage(result));
+    const char* message = CheckMessage(result);
+    if (targeted && result == Configured)
+        message = "Selected Apple device verified; already configured";
+    if (targeted && result == NoAppleDevice)
+        message = "Selected Apple device not found";
+    printf("Check result: %s\n", message);
     printf("Check code: %d\n", static_cast<int>(result));
 
     if (check) return result;
