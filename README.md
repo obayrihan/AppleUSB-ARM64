@@ -1,4 +1,4 @@
-# AppleUSB-ARM64
+#AppleUSB-ARM64 — iPhone & iPad USB Tethering Driver for Windows on ARM
 
 Native Apple USB tethering driver for Windows on ARM64.
 
